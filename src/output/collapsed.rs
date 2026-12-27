@@ -20,7 +20,7 @@ impl<'a> CollapsedOutput<'a> {
         let mut stacks: Vec<_> = self.aggregator.get_stacks().iter().collect();
 
         // Sort by count (descending) for readability
-        stacks.sort_by(|a, b| b.1.cmp(a.1));
+        stacks.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
 
         for (stack, count) in stacks {
             for (i, frame) in stack.iter().enumerate() {

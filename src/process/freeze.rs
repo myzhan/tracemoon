@@ -71,6 +71,9 @@ mod linux {
                         match ptrace::seize(Pid::from_raw(tid), ptrace::Options::empty()) {
                             Ok(()) => {}
                             Err(nix::errno::Errno::ESRCH) => continue,
+                            Err(nix::errno::Errno::EPERM | nix::errno::Errno::EACCES) => {
+                                return Err(TracemoonError::PermissionDenied { pid })
+                            }
                             Err(e) => {
                                 return Err(TracemoonError::Other(format!(
                                     "seize thread {tid}: {e}"

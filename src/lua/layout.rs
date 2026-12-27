@@ -93,6 +93,7 @@ pub struct LuaLayout {
 
     // --- Proto (identical across 5.4/5.5, but parameterized for safety) ---
     pub pr_linedefined: usize,
+    pub pr_lastlinedefined: usize,
     pub pr_lineinfo: usize,
     pub pr_abslineinfo: usize,
     pub pr_sizelineinfo: usize,
@@ -160,6 +161,7 @@ impl LuaLayout {
             callstatus_is_u32: false,
             cist_c_mask: 1 << 1, // 0x02
             pr_linedefined: 44,
+            pr_lastlinedefined: 48,
             pr_lineinfo: 88,
             pr_abslineinfo: 96,
             pr_sizelineinfo: 28,
@@ -201,6 +203,7 @@ impl LuaLayout {
             callstatus_is_u32: true,
             cist_c_mask: 1 << 15, // 0x8000
             pr_linedefined: 44,
+            pr_lastlinedefined: 48,
             pr_lineinfo: 88,
             pr_abslineinfo: 96,
             pr_sizelineinfo: 28,
@@ -311,13 +314,22 @@ impl LuaLayout {
 
     /// Read a Lua string (source name / upvalue name) from a TString address.
     /// Strips a leading `@` (Lua's file-source marker).
-    pub fn read_lua_string(&self, r: &dyn ProcessMemoryReader, ts_addr: usize) -> Result<String> {
+    #[cfg(test)]
+    fn read_lua_string(&self, r: &dyn ProcessMemoryReader, ts_addr: usize) -> Result<String> {
+        self.read_source(r, ts_addr).map(|(s, _)| s)
+    }
+
+    pub fn read_source(
+        &self,
+        r: &dyn ProcessMemoryReader,
+        ts_addr: usize,
+    ) -> Result<(String, bool)> {
         if ts_addr == 0 {
-            return Ok(String::new());
+            return Ok((String::new(), false));
         }
         let tt = read_struct::<u8>(r, self.at(ts_addr, self.ts_tt))?;
         if tt & 0x0F != LUA_TSTRING {
-            return Ok(String::new());
+            return Ok((String::new(), false));
         }
         let is_short = (tt & 0x30) == 0;
 
@@ -336,13 +348,15 @@ impl LuaLayout {
 
         // Bound before allocating: `len` is a field of untrusted remote memory.
         if len == 0 || len > MAX_LUA_STRING_LEN {
-            return Ok(String::new());
+            return Ok((String::new(), false));
         }
         validate_addr(data_addr, len)?;
 
         let bytes = r.read_memory(data_addr, len)?;
         let s = String::from_utf8_lossy(&bytes).to_string();
-        Ok(s.strip_prefix('@').map(String::from).unwrap_or(s))
+        // An unmarked Lua chunk may contain the entire body of load().
+        let literal = !s.starts_with(['@', '=']);
+        Ok((s.strip_prefix('@').map(String::from).unwrap_or(s), literal))
     }
 }
 
@@ -387,6 +401,7 @@ mod tests {
         assert_eq!(l.ci_callstatus, offset_of!(CallInfo, callstatus));
         assert_eq!(l.ci_size, size_of::<CallInfo>());
 
+        assert_eq!(l.pr_lastlinedefined, offset_of!(Proto, lastlinedefined));
         assert_eq!(l.pr_linedefined, offset_of!(Proto, linedefined));
         assert_eq!(l.pr_lineinfo, offset_of!(Proto, lineinfo));
         assert_eq!(l.pr_abslineinfo, offset_of!(Proto, abslineinfo));

@@ -5,7 +5,10 @@ mod capture;
 mod core;
 mod html;
 mod layout;
-mod snapshot;
+pub(crate) mod query;
+pub(crate) mod snapshot;
+use crate::agent::{arg, page_args, Options};
+use serde_json::{json, Value};
 #[cfg(test)]
 mod tests;
 
@@ -164,15 +167,10 @@ pub fn cli() -> Command<'static> {
                 .long("service")
                 .takes_value(true)
                 .multiple_occurrences(true)
-                .help("Select a skynet service in a core"),
+                .help("Select a skynet service in a snapshot or core"),
         )
-        .arg(
-            Arg::new("format")
-                .long("format")
-                .takes_value(true)
-                .possible_values(["text", "html"])
-                .help("Report format (default: html for .html/.htm output, otherwise text)"),
-        )
+        .args(page_args())
+        .args(query::privacy_args())
         .arg(
             Arg::new("show-addresses")
                 .long("show-addresses")
@@ -189,34 +187,78 @@ pub fn cli() -> Command<'static> {
             "10",
             "Maximum large objects shown per heap (1-100)",
         ));
-    let inspect = Command::new("inspect")
-        .about("Show a captured object's holding paths and preview")
-        .arg(Arg::new("input").required(true))
-        .arg(Arg::new("exe").long("exe").takes_value(true))
+    let offline = |name, about| {
+        Command::new(name)
+            .about(about)
+            .args(page_args())
+            .args(query::privacy_args())
+            .arg(crate::config::service_arg())
+            .arg(Arg::new("input").required(true))
+            .arg(Arg::new("exe").long("exe").takes_value(true))
+            .arg(
+                Arg::new("lua-version")
+                    .long("lua-version")
+                    .takes_value(true)
+                    .possible_values(["5.4"]),
+            )
+            .arg(Arg::new("state").long("state").takes_value(true))
+            .arg(
+                Arg::new("show-addresses")
+                    .long("show-addresses")
+                    .help("Include raw addresses for debugging and exact object inspection"),
+            )
+    };
+    let inspect = offline("inspect", "Inspect a captured object").arg(arg("object").required(true));
+    let filters = || {
+        vec![
+            arg("type"),
+            arg("min-bytes"),
+            arg("sort").possible_values(["shallow_bytes", "entries", "address"]),
+        ]
+    };
+    let search = offline("search", "Find tables by captured key or objects by text")
+        .args(filters())
         .arg(
-            Arg::new("lua-version")
-                .long("lua-version")
-                .takes_value(true)
-                .possible_values(["5.4"]),
+            arg("key")
+                .required_unless_present("text")
+                .conflicts_with("text"),
         )
-        .arg(Arg::new("state").long("state").takes_value(true))
-        .arg(
-            Arg::new("show-addresses")
-                .long("show-addresses")
-                .help("Include raw addresses for debugging and exact object inspection"),
-        )
-        .arg(
-            Arg::new("object")
-                .long("object")
-                .takes_value(true)
-                .required(true),
-        );
+        .arg(arg("text"));
+    let refs = offline(
+        "refs",
+        "List direct references including weak and conditional edges",
+    )
+    .arg(arg("object").required(true))
+    .arg(
+        arg("direction")
+            .possible_values(["incoming", "outgoing"])
+            .default_value("incoming"),
+    );
+    let paths = offline("paths", "List strong holding paths")
+        .arg(arg("object").required(true))
+        .arg(arg("max-paths"))
+        .arg(arg("max-depth"));
     Command::new("mem")
         .about("Capture and inspect Lua heap ownership")
         .subcommand_required(true)
         .subcommand(capture)
         .subcommand(report)
         .subcommand(inspect)
+        .subcommand(offline("objects", "Rank heap objects").args(filters()))
+        .subcommand(search)
+        .subcommand(refs)
+        .subcommand(paths)
+        .subcommand(offline(
+            "analyze",
+            "Show large and sparse tables with evidence",
+        ))
+        .subcommand(
+            offline(
+                "diff",
+                "Compare private object groups by service, type and module path",
+            )
+            .arg(Arg::new("after").required(true)),
+        )
 }
 
 pub fn parse(args: &ArgMatches) -> clap::Result<MemoryCommand> {
@@ -321,13 +363,10 @@ pub fn parse(args: &ArgMatches) -> clap::Result<MemoryCommand> {
                 .map(address)
                 .transpose()?
                 .map(|a| a as usize),
-            services: if command == "report" {
-                args.values_of("service")
-                    .map(|v| v.map(String::from).collect())
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            },
+            services: args
+                .values_of("service")
+                .map(|v| v.map(String::from).collect())
+                .unwrap_or_default(),
         },
         format,
         show_addresses: args.is_present("show-addresses"),
@@ -338,7 +377,7 @@ pub fn parse(args: &ArgMatches) -> clap::Result<MemoryCommand> {
         } else {
             1
         },
-        object: if command == "inspect" {
+        object: if matches!(command, "inspect" | "refs" | "paths") {
             Some(address(args.value_of("object").unwrap_or_default())?)
         } else {
             None
@@ -346,9 +385,35 @@ pub fn parse(args: &ArgMatches) -> clap::Result<MemoryCommand> {
     })
 }
 
-pub fn run(command: MemoryCommand) -> Result<()> {
+#[cfg(test)]
+fn run(command: MemoryCommand) -> Result<()> {
+    run_with(command, &Options::default()).map(|_| ())
+}
+
+pub(crate) fn load_snapshot(path: &Path) -> Result<snapshot::Snapshot> {
+    let mut s = snapshot::Snapshot::read(path)?;
+    analyze::classify(&mut s);
+    Ok(s)
+}
+
+fn load(input: &Path, options: &core::Options) -> Result<snapshot::Snapshot> {
+    let mut snapshot = if core::is_core(input)? {
+        core::read(input, options)?
+    } else {
+        if options.exe.is_some() || options.lua54 || options.state.is_some() {
+            return Err(TracemoonError::Config(
+                "--exe, --lua-version and --state apply only to ELF cores".into(),
+            ));
+        }
+        return load_snapshot(input);
+    };
+    analyze::classify(&mut snapshot);
+    Ok(snapshot)
+}
+
+pub fn run_with(command: MemoryCommand, q: &Options) -> Result<Value> {
     match command {
-        MemoryCommand::Capture(options) => capture_process(options),
+        MemoryCommand::Capture(options) => capture_process(options, q),
         MemoryCommand::Report {
             input,
             core,
@@ -358,17 +423,36 @@ pub fn run(command: MemoryCommand) -> Result<()> {
             show_addresses,
             format,
         } => {
-            let mut snapshot = if core::is_core(&input)? {
-                core::read(&input, &core)?
-            } else {
-                if core != core::Options::default() {
-                    return Err(TracemoonError::Config(
-                        "--exe, --lua-version, --state and --service apply only to ELF core input"
-                            .into(),
-                    ));
+            let mut snapshot = load(&input, &core)?;
+            if q.json || !matches!(q.command.as_str(), "" | "mem report" | "mem inspect") {
+                let after = q
+                    .value("after")
+                    .map(|s| load(Path::new(s), &core))
+                    .transpose()?;
+                let data = query::query(&snapshot, q, object, after.as_ref())?;
+                if let Some(output) = output {
+                    let response = crate::agent::bounded(
+                        crate::agent::response(&q.command, Ok(data)),
+                        q.max_bytes,
+                    );
+                    if response["ok"] != true {
+                        return Err(TracemoonError::Config(
+                            "Report exceeds JSON output budget".into(),
+                        ));
+                    }
+                    write_report(&output, &input, core.exe.as_deref(), &response.to_string())?;
+                    return Ok(json!({"artifact":output,"incomplete":snapshot.incomplete}));
                 }
-                snapshot::Snapshot::read(&input)?
-            };
+                return Ok(data);
+            }
+            if !core.services.is_empty() {
+                snapshot
+                    .heaps
+                    .retain(|h| query::selected(h, &core.services));
+                if snapshot.heaps.is_empty() {
+                    return Err(TracemoonError::Config("No matching service".into()));
+                }
+            }
             if object.is_some_and(|address| {
                 !snapshot
                     .heaps
@@ -379,7 +463,6 @@ pub fn run(command: MemoryCommand) -> Result<()> {
                     "Object address is not present in this snapshot".into(),
                 ));
             }
-            analyze::classify(&mut snapshot);
             let report = match format {
                 ReportFormat::Text => {
                     analyze::report_with_addresses(&snapshot, top, object, show_addresses)
@@ -391,12 +474,17 @@ pub fn run(command: MemoryCommand) -> Result<()> {
             } else {
                 print!("{report}");
             }
-            Ok(())
+            Ok(Value::Null)
         }
     }
 }
 
-fn write_report(output: &Path, input: &Path, exe: Option<&Path>, report: &str) -> Result<()> {
+pub(crate) fn write_report(
+    output: &Path,
+    input: &Path,
+    exe: Option<&Path>,
+    report: &str,
+) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::MetadataExt;
 
@@ -435,7 +523,7 @@ fn write_report(output: &Path, input: &Path, exe: Option<&Path>, report: &str) -
     Ok(())
 }
 
-fn capture_process(options: CaptureOptions) -> Result<()> {
+fn capture_process(options: CaptureOptions, q: &Options) -> Result<Value> {
     if !cfg!(all(target_os = "linux", target_pointer_width = "64")) {
         return Err(TracemoonError::Config(
             "Heap capture requires 64-bit Linux; offline report/inspect work on macOS too".into(),
@@ -460,7 +548,7 @@ fn capture_process(options: CaptureOptions) -> Result<()> {
     let child = options
         .command
         .as_ref()
-        .map(|argv| SpawnedChild::spawn(argv))
+        .map(|argv| SpawnedChild::spawn(argv, q.json))
         .transpose()?;
     let pid = match (&child, options.pid) {
         (Some(child), None) => {
@@ -471,6 +559,13 @@ fn capture_process(options: CaptureOptions) -> Result<()> {
         (None, Some(pid)) => pid,
         _ => return Err(TracemoonError::Config("Specify exactly one target".into())),
     };
+    if !crate::process::process_exists(pid) {
+        return Err(TracemoonError::ProcessNotFound { pid });
+    }
+    #[cfg(target_os = "linux")]
+    if options.pid.is_some() && q.json {
+        crate::diagnostics::check_access(pid)?;
+    }
     let version = options.version.or_else(|| detect_lua_version(pid));
     if version != Some(LuaVersion::Lua54) {
         return Err(TracemoonError::Config(
@@ -562,12 +657,22 @@ fn capture_process(options: CaptureOptions) -> Result<()> {
     }
     analyze::classify(&mut snapshot);
     snapshot.write(&options.output)?;
-    print!("{}", analyze::report(&snapshot, 10, None));
-    eprintln!("Heap graph saved to {}", options.output.display());
+    let data = if q.json {
+        let mut data = query::summary(&snapshot);
+        data["artifact"] = json!(options.output);
+        data
+    } else {
+        print!("{}", analyze::report(&snapshot, 10, None));
+        if !q.quiet {
+            eprintln!("Heap graph saved to {}", options.output.display());
+        }
+        Value::Null
+    };
     if snapshot.incomplete {
-        return Err(TracemoonError::Other(
-            "Incomplete heap capture saved; see snapshot diagnostics".into(),
-        ));
+        return Err(TracemoonError::Partial {
+            data: Box::new(data),
+            source: Box::new(TracemoonError::Incomplete),
+        });
     }
-    Ok(())
+    Ok(data)
 }

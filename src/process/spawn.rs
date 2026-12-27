@@ -37,7 +37,7 @@ pub struct SpawnedChild {
 impl SpawnedChild {
     /// Spawn `argv` as a child. On Linux the child is stopped at the post-exec `SIGTRAP`
     /// and remains frozen until [`resume`](Self::resume) is called.
-    pub fn spawn(argv: &[String]) -> Result<Self> {
+    pub fn spawn(argv: &[String], isolate: bool) -> Result<Self> {
         if argv.is_empty() {
             return Err(TracemoonError::Config(
                 "No command given to spawn".to_string(),
@@ -46,6 +46,10 @@ impl SpawnedChild {
 
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]);
+        if isolate {
+            // Child output must never enter the profiler's JSON stream.
+            cmd.stdout(std::process::Stdio::null());
+        }
 
         #[cfg(target_os = "linux")]
         {
@@ -70,7 +74,7 @@ impl SpawnedChild {
         // after the ptrace detach.
         drop(child);
 
-        info!("Spawned child process {} ({})", pid, argv.join(" "));
+        info!("Spawned child process {}", pid);
 
         // From here on the child is ours to clean up, including on the error paths below.
         let spawned = Self { pid };

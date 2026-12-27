@@ -35,6 +35,7 @@ enum FunctionRef {
 pub struct StackFrame {
     /// Source file name (empty for C functions).
     pub source: String,
+    pub literal_source: bool,
     /// Function name (may be empty for anonymous functions).
     pub name: String,
     /// Line number (-1 for C functions or unknown).
@@ -46,6 +47,9 @@ pub struct StackFrame {
     /// If set, the frame is rendered verbatim (used for synthetic root labels
     /// such as `[service:name]` in multi-VM mode).
     pub raw_label: Option<String>,
+    pub service_handle: Option<u32>,
+    pub function_start_line: Option<i32>,
+    pub function_end_line: Option<i32>,
 }
 
 impl StackFrame {
@@ -57,6 +61,10 @@ impl StackFrame {
             line: -1,
             is_c: true,
             func_addr: addr,
+            literal_source: false,
+            service_handle: None,
+            function_start_line: None,
+            function_end_line: None,
             raw_label: None,
         }
     }
@@ -69,6 +77,10 @@ impl StackFrame {
             line,
             is_c: false,
             func_addr: 0,
+            literal_source: false,
+            service_handle: None,
+            function_start_line: None,
+            function_end_line: None,
             raw_label: None,
         }
     }
@@ -81,6 +93,10 @@ impl StackFrame {
             line: -1,
             is_c: false,
             func_addr: 0,
+            literal_source: false,
+            service_handle: None,
+            function_start_line: None,
+            function_end_line: None,
             raw_label: Some(label),
         }
     }
@@ -264,28 +280,25 @@ impl<'a> StackWalker<'a> {
         }
 
         let source_ts = read_struct::<u64>(self.reader, self.at(proto_addr, l.pr_source))? as usize;
-        let source = l.read_lua_string(self.reader, source_ts)?;
-        let line = self.calculate_line(proto_addr, ci_addr)?;
-        let name = self.function_name(proto_addr)?;
-
-        Ok(StackFrame::lua_function(source, name, line))
-    }
-
-    /// Name of a Lua function.
-    ///
-    /// Lua does not record a function's own name in its `Proto`: `Upvaldesc.name` holds the
-    /// names of *captured variables*, so using it labels a function with its callee (a
-    /// `local function process_data() ... compute_heavy() ... end` would be reported as
-    /// `compute_heavy`). Only the main chunk is unambiguous; everything else stays unnamed
-    /// and renders as `source:line`.
-    fn function_name(&self, proto_addr: usize) -> Result<String> {
-        let linedefined =
-            read_struct::<i32>(self.reader, self.at(proto_addr, self.layout.pr_linedefined))?;
-        Ok(if linedefined == 0 {
-            "main".to_string()
-        } else {
-            String::new()
-        })
+        let (source, literal) = l.read_source(self.reader, source_ts)?;
+        let start = read_struct::<i32>(self.reader, self.at(proto_addr, l.pr_linedefined))?;
+        let end = read_struct::<i32>(self.reader, self.at(proto_addr, l.pr_lastlinedefined)).ok();
+        let line = self.calculate_line(proto_addr, ci_addr, start)?;
+        // Upvaldesc names are captured variables. Only the main chunk has an
+        // unambiguous name, so use the definition range for navigation instead.
+        let mut frame = StackFrame::lua_function(
+            source,
+            if start == 0 {
+                "main".into()
+            } else {
+                String::new()
+            },
+            line,
+        );
+        frame.literal_source = literal;
+        frame.function_start_line = (start > 0).then_some(start);
+        frame.function_end_line = end.filter(|&n| start > 0 && n >= start);
+        Ok(frame)
     }
 
     /// Calculate line number from the saved program counter and Proto lineinfo.
@@ -295,9 +308,8 @@ impl<'a> StackWalker<'a> {
     /// yields the current instruction's line. Do not subtract one from `savedpc` again; the
     /// remaining off-by-one risk is only in the *clamp*, whose legal maximum is
     /// `sizelineinfo` (one entry per instruction), not `sizelineinfo - 1`.
-    fn calculate_line(&self, proto_addr: usize, ci_addr: usize) -> Result<i32> {
+    fn calculate_line(&self, proto_addr: usize, ci_addr: usize, linedefined: i32) -> Result<i32> {
         let l = self.layout;
-        let linedefined = read_struct::<i32>(self.reader, self.at(proto_addr, l.pr_linedefined))?;
         let code_start = read_struct::<u64>(self.reader, self.at(proto_addr, l.pr_code))? as usize;
         let savedpc = l.ci_savedpc(self.reader, ci_addr)?;
         let lineinfo_addr =
@@ -408,6 +420,7 @@ mod tests {
         r.write_u64(CLOSURE + layout.lcl_p, PROTO as u64);
 
         r.write_i32(PROTO + layout.pr_linedefined, linedefined);
+        r.write_i32(PROTO + layout.pr_lastlinedefined, 25);
         r.write_u64(PROTO + layout.pr_source, SOURCE_TS as u64);
         r.write_u64(PROTO + layout.pr_code, CODE as u64);
         r.write_u64(PROTO + layout.pr_lineinfo, LINEINFO as u64);
@@ -436,6 +449,8 @@ mod tests {
             // savedpc is index 2, so the line is linedefined + delta[0] + delta[1].
             assert_eq!(frames[0].source, "t.lua", "{version:?}");
             assert_eq!(frames[0].line, 13, "{version:?}");
+            assert_eq!(frames[0].function_start_line, Some(10));
+            assert_eq!(frames[0].function_end_line, Some(25));
             assert_eq!(frames[0].format(), "t.lua:13", "{version:?}");
         }
     }

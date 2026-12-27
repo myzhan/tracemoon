@@ -7,15 +7,20 @@
 #[macro_use]
 extern crate log;
 
+mod agent;
 mod config;
+mod cpu;
+mod diagnostics;
 mod error;
 mod lua;
+mod mcp;
 mod memory;
 mod output;
 mod process;
 mod sampler;
 mod symbols;
 
+use serde_json::Value;
 use std::process::ExitCode;
 
 use config::{Config, RunMode};
@@ -48,59 +53,108 @@ fn check_permissions() {
     }
 }
 
-fn run() -> Result<(), TracemoonError> {
-    let config = Config::from_commandline();
-    let offline_memory = matches!(config.memory, Some(memory::MemoryCommand::Report { .. }));
-    if !offline_memory {
+fn run(config: Config) -> error::Result<Value> {
+    if !config.options.json
+        && !config.options.quiet
+        && config.mode != RunMode::Query
+        && !matches!(config.memory, Some(memory::MemoryCommand::Report { .. }))
+    {
         check_permissions();
     }
-
+    if let Some(pid) = config.pid {
+        if config.command.is_none() && !process::process_exists(pid) {
+            return Err(TracemoonError::ProcessNotFound { pid });
+        }
+        #[cfg(target_os = "linux")]
+        if config.command.is_none() && config.options.json {
+            diagnostics::check_access(pid)?;
+        }
+    }
     // dump/top validate the target internally (via build_target); record keeps its
     // existing attach-vs-spawn split so spawn owns the child lifecycle.
     match config.mode {
-        RunMode::Memory => return memory::run(config.memory.expect("memory CLI configuration")),
+        RunMode::Query => {
+            return match config.options.command.as_str() {
+                "ps" | "doctor" | "services" => diagnostics::run(&config.options),
+                "mcp" => mcp::serve(&config.options),
+                _ => cpu::run(&config.options),
+            }
+        }
+        RunMode::Memory => {
+            return memory::run_with(
+                config.memory.expect("memory CLI configuration"),
+                &config.options,
+            )
+        }
         RunMode::Dump => return run_dump(config.pid, config.command.clone(), config),
         RunMode::Top => return run_top(config.pid, config.command.clone(), config),
         RunMode::Record => {}
     }
 
     match (config.pid, config.command.clone()) {
-        (Some(_), Some(_)) => {
-            return Err(TracemoonError::Config(
-                "Specify either -p <PID> to attach or a command after -- to spawn, not both."
-                    .to_string(),
-            ));
-        }
+        (Some(_), Some(_)) => Err(TracemoonError::Config(
+            "Specify either -p <PID> to attach or a command after -- to spawn, not both."
+                .to_string(),
+        )),
         (Some(pid), None) => {
             info!("Starting profiler for PID {}", pid);
-            run_profiler(pid, config)?;
+            run_profiler(pid, config)
         }
         (None, Some(argv)) => {
-            info!("Spawning and profiling: {}", argv.join(" "));
-            run_profiler_spawn(argv, config)?;
+            info!("Spawning target for profiling");
+            run_profiler_spawn(argv, config)
         }
-        (None, None) => {
-            return Err(TracemoonError::Config(
-                "No target specified. Use -p <PID> to attach, or -- <command> to spawn."
-                    .to_string(),
-            ));
-        }
+        (None, None) => Err(TracemoonError::Config(
+            "No target specified. Use -p <PID> to attach, or -- <command> to spawn.".to_string(),
+        )),
     }
+}
 
-    Ok(())
+fn emit(command: &str, result: error::Result<Value>, limit: usize) -> ExitCode {
+    let doc = agent::bounded(agent::response(command, result), limit);
+    println!("{doc}");
+    if doc["ok"] == true {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn main() -> ExitCode {
-    // Initialize logging
-    env_logger::builder()
-        .format_timestamp_millis()
-        .filter_level(log::LevelFilter::Info)
-        .parse_default_env()
-        .init();
-
-    // Run the profiler
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
+    let args: Vec<_> = std::env::args().collect();
+    let flags = &args[..args.iter().position(|s| s == "--").unwrap_or(args.len())];
+    let requested = flags.windows(2).any(|w| w == ["--format", "json"])
+        || flags.iter().any(|s| s == "--format=json");
+    let config = match Config::from_args(&args) {
+        Ok(c) => c,
+        Err(e) if requested && e.use_stderr() => {
+            return emit("cli", Err(TracemoonError::Config(e.to_string())), 0)
+        }
+        Err(e) => e.exit(),
+    };
+    let q = config.options.clone();
+    if !q.quiet {
+        env_logger::builder()
+            .format_timestamp_millis()
+            .filter_level(if q.json {
+                log::LevelFilter::Warn
+            } else {
+                log::LevelFilter::Info
+            })
+            .parse_default_env()
+            .init();
+    }
+    let result = run(config);
+    if q.json && q.command != "mcp" {
+        return emit(&q.command, result, q.max_bytes);
+    }
+    match result {
+        Ok(value) => {
+            if !value.is_null() {
+                println!("{value:#}");
+            }
+            ExitCode::SUCCESS
+        }
         Err(TracemoonError::PermissionDenied { pid }) => {
             eprintln!("Error: Permission denied accessing process {}.", pid);
             eprintln!();

@@ -1,7 +1,6 @@
 //! Command-line configuration
 
 use clap::{crate_name, crate_version, Arg, Command};
-use log::info;
 use remoteprocess::Pid;
 
 use crate::lua::LuaVersion;
@@ -16,6 +15,7 @@ pub const DEFAULT_DURATION: u64 = 0;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RunMode {
     Memory,
+    Query,
     /// Sample for a duration and write a flamegraph / collapsed file.
     Record,
     /// Print a one-shot snapshot of the current stack(s) and exit.
@@ -26,6 +26,7 @@ pub enum RunMode {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    pub options: crate::agent::Options,
     pub memory: Option<crate::memory::MemoryCommand>,
     /// Output mode (record / dump / top).
     pub mode: RunMode,
@@ -36,7 +37,7 @@ pub struct Config {
     /// Sample rate in Hz (samples per second)
     pub sample_rate: u32,
 
-    /// Duration in seconds (0 = run until Ctrl+C)
+    /// Duration in seconds (0 = until Ctrl+C, JSON defaults to 5s)
     pub duration: u64,
 
     /// Output file path (None = stdout)
@@ -55,6 +56,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            options: Default::default(),
             memory: None,
             mode: RunMode::Record,
             pid: None,
@@ -69,28 +71,37 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Parse configuration from command line
-    pub fn from_commandline() -> Config {
-        let args: Vec<String> = std::env::args().collect();
-        Config::from_args(&args).unwrap_or_else(|e| e.exit())
-    }
-
     /// Parse configuration from argument list
     pub fn from_args(args: &[String]) -> clap::Result<Config> {
         let record_cmd = Command::new("record")
             .about("Record a Lua profile to a flamegraph / collapsed file")
             .args(shared_args())
             .arg(
+                Arg::new("timeline")
+                    .long("timeline")
+                    .help("Store a bounded sequence of ticks in .tprof"),
+            )
+            .arg(
+                crate::agent::arg("timeline-limit")
+                    .requires("timeline")
+                    .help("Maximum recorded ticks, default 100000"),
+            )
+            .arg(
                 Arg::new("output")
                     .short('o')
                     .long("output")
                     .value_name("FILE")
-                    .help("Output file path (.svg for flamegraph, .txt for collapsed stacks)")
+                    .help("Output file path (.tprof for offline queries, .svg or collapsed stacks)")
                     .default_value("flamegraph.svg")
                     .takes_value(true),
             );
 
         let dump_cmd = Command::new("dump")
+            .args(crate::agent::page_args())
+            .arg(
+                crate::agent::arg("timeout-ms")
+                    .help("Stack discovery timeout in ms (default 1500)"),
+            )
             .about("Print a one-shot snapshot of the current stack(s) and exit")
             .arg(pid_arg())
             .arg(lua_version_arg())
@@ -110,20 +121,30 @@ impl Config {
             .subcommand(dump_cmd)
             .subcommand(top_cmd);
 
-        let matches = app.try_get_matches_from(args)?;
+        let matches = crate::agent::cli(app).try_get_matches_from(args)?;
 
         let mut config = Config::default();
         if let Some(("mem", args)) = matches.subcommand() {
+            let (sub, m) = args
+                .subcommand()
+                .ok_or_else(|| crate::agent::invalid("Missing memory command"))?;
+            config.options = crate::agent::Options::parse(&format!("mem {sub}"), m)?;
             config.mode = RunMode::Memory;
             config.memory = Some(crate::memory::parse(args)?);
             return Ok(config);
         }
 
+        if let Some((name, m)) = matches.subcommand() {
+            config.options = crate::agent::Options::parse(name, m)?;
+        }
         let (mode, sub_matches) = match matches.subcommand() {
             Some(("record", m)) => (RunMode::Record, m),
             Some(("dump", m)) => (RunMode::Dump, m),
             Some(("top", m)) => (RunMode::Top, m),
-            _ => return Ok(config),
+            _ => {
+                config.mode = RunMode::Query;
+                return Ok(config);
+            }
         };
         config.mode = mode;
         config.services = sub_matches
@@ -183,6 +204,21 @@ impl Config {
             config.output_file = sub_matches.value_of("output").map(String::from);
         }
 
+        if config.options.flag("timeline")
+            && !config
+                .output_file
+                .as_deref()
+                .is_some_and(|s| s.ends_with(".tprof"))
+        {
+            return Err(crate::agent::invalid("--timeline requires -o FILE.tprof"));
+        }
+        if config.options.json
+            && mode != RunMode::Dump
+            && config.duration == 0
+            && !config.options.flag("timeout-ms")
+        {
+            config.duration = 5;
+        }
         // Optional Lua version override
         if let Some(v) = sub_matches.value_of("lua-version") {
             let parsed = v.parse().map_err(|_| {
@@ -202,7 +238,6 @@ impl Config {
             }
         }
 
-        info!("Configuration: {:?}", config);
         Ok(config)
     }
 }
@@ -216,7 +251,7 @@ fn pid_arg() -> Arg<'static> {
         .takes_value(true)
 }
 
-fn lua_version_arg() -> Arg<'static> {
+pub(crate) fn lua_version_arg() -> Arg<'static> {
     Arg::new("lua-version")
         .long("lua-version")
         .value_name("VERSION")
@@ -233,7 +268,7 @@ fn command_arg() -> Arg<'static> {
         .takes_value(true)
 }
 
-fn service_arg() -> Arg<'static> {
+pub(crate) fn service_arg() -> Arg<'static> {
     Arg::new("service")
         .long("service")
         .value_name("NAME_OR_HANDLE")
@@ -244,7 +279,7 @@ fn service_arg() -> Arg<'static> {
 
 /// Args shared by `record` and `top` (dump uses a narrower subset).
 fn shared_args() -> Vec<Arg<'static>> {
-    vec![
+    let mut args = vec![
         pid_arg(),
         Arg::new("rate")
             .short('r')
@@ -263,7 +298,10 @@ fn shared_args() -> Vec<Arg<'static>> {
         lua_version_arg(),
         service_arg(),
         command_arg(),
-    ]
+    ];
+    args.extend(crate::agent::page_args());
+    args.push(crate::agent::arg("timeout-ms").help("Best-effort sampling deadline in ms"));
+    args
 }
 
 #[cfg(test)]

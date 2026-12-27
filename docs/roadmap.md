@@ -1,11 +1,19 @@
 # Roadmap
 
-Current direction and implementation status as of 2026-11-20.
+Current direction and implementation status as of 2026-12-27.
 
 [Implementation notes](lua-profiler-ptrace.md) describe the existing profiler.
 [Memory snapshot design](memory-snapshot-design.md) describes the heap analyzer and its remaining work.
 This roadmap records priorities and scope; proposed commands are not available until
 implemented and validated. The original item IDs are retained for continuity.
+
+## Agent interface
+
+[Machine queries](agents.md) include versioned JSON responses, target diagnostics,
+read-only MCP sessions, offline CPU profiles, a bounded optional tick timeline and
+heap queries. CPU analysis identifies repeated observations within the recorded
+timeline. Speedscope export remains separate. Heap comparisons group private
+shallow bytes by service, type and optional business path.
 
 ## Current capabilities
 
@@ -77,7 +85,7 @@ remote reads. Capture limits return a saved incomplete result and a nonzero exit
 
 The goal is a clear report from one capture: which service consumes memory, what its large
 objects contain, and which roots, module fields, or function upvalues hold those objects.
-Snapshot comparison is deferred.
+Snapshot comparison supports grouped byte deltas. Object identity across runs is unknown.
 
 The earlier live-memory-sampling proposal is replaced by:
 
@@ -178,9 +186,9 @@ If operators need one file per service, add `--split-by-service` with stable han
 identity, safe filenames, shared tick accounting, and consistent metadata. Avoid wrapping
 whole aggregators per service unless the output model actually requires it.
 
-### T1-1 Consecutive stack observations — needs measurement design
+### T1-1 Consecutive stack observations — available in recorded timelines
 
-This could highlight stacks observed repeatedly over a time window. It must not be named
+The `analyze` command highlights identical consecutive observations. This must not be named
 or presented as measured message latency or a proven stall.
 
 Identical samples may come from a hot loop, repeated short requests, blocking, or a suspended
@@ -240,4 +248,4 @@ implementations. No one-to-two-week estimate or release commitment is retained.
 - DWARF source-line lookup for native C frames.
 - Exact message latency from repeated stack samples.
 - Heap allocation-site history reconstructed from an ordinary snapshot.
-- Snapshot comparison before a useful, trustworthy single-snapshot report exists.
+- Tracking individual Lua object lifetimes across independent snapshots.

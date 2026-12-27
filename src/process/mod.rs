@@ -37,7 +37,10 @@ pub fn process_exists(pid: Pid) -> bool {
     #[cfg(target_os = "macos")]
     {
         // Signal 0 performs the permission/existence checks without delivering anything.
-        unsafe { libc::kill(pid, 0) == 0 }
+        unsafe {
+            libc::kill(pid, 0) == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]

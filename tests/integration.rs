@@ -308,6 +308,57 @@ fn record(skynet: bool, service: Option<&str>) -> String {
 }
 
 #[test]
+#[ignore = "requires built vendors and Linux ptrace"]
+fn agent_record_roundtrips_without_child_stdout() {
+    for skynet in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("agent.tprof");
+        let mut command = tracer(skynet);
+        command
+            .args([
+                "record",
+                "--format=json",
+                "--timeline",
+                "--timeline-limit",
+                "5",
+                "-d",
+                "2",
+                "-o",
+            ])
+            .arg(&profile);
+        target(&mut command, skynet);
+        let response: Value = serde_json::from_slice(&run(command).stdout).unwrap();
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["data"]["timeline_truncated"], true);
+        let mut report = tracer(false);
+        report.args(["report", "--format=json"]).arg(&profile);
+        if skynet {
+            let services = response["data"]["services"].as_array().unwrap();
+            let alpha = services
+                .iter()
+                .find(|s| s["service"]["label"] == "trace_alpha")
+                .unwrap();
+            report.args(["--service", alpha["service"]["handle"].as_str().unwrap()]);
+        }
+        let result: Value = serde_json::from_slice(&run(report).stdout).unwrap();
+        assert!(result["data"]["selected_stacks"].as_u64().unwrap() > 0);
+        if skynet {
+            assert_eq!(result["data"]["service_count"], 1);
+            assert_eq!(
+                result["data"]["services"][0]["service"]["label"],
+                "trace_alpha"
+            );
+        } else {
+            assert!(result["data"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["frame"]["function_start_line"] == 19));
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires built vendors and Linux ptrace; mandatory in integration CI"]
 fn plain_lua_cpu_samples_have_lua_and_native_symbols() {
     let stacks = record(false, None);

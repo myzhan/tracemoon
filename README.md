@@ -4,6 +4,24 @@
 
 A sampling profiler for Lua 5.4 and 5.5, inspired by [py-spy](https://github.com/benfred/py-spy). Attach to a running Lua process, capture mixed Lua + C call stacks, and generate interactive flamegraph SVGs. It also profiles [skynet](https://github.com/cloudwu/skynet) processes that host many Lua VMs in a single process.
 
+## Agent quick start
+
+Use `--format json` for a single versioned response on stdout. Use a private
+working directory for recordings and snapshots.
+
+```bash
+tracemoon doctor --format json
+tracemoon ps --format json
+tracemoon record -d 5 -o cpu.tprof --timeline --format json -- lua tests/lua/multi_func.lua
+tracemoon report cpu.tprof --top 10 --format json
+tracemoon mem search heap.tmoon --key sessions --format json
+tracemoon mcp --allow-file cpu.tprof --allow-file heap.tmoon
+```
+
+See the [agent interface](docs/agents.md) for supported queries, response fields,
+budgets and MCP sessions. The [tracemoon Skill](skills/tracemoon/SKILL.md) includes
+CPU, Skynet, heap and ELF core workflows.
+
 ## Example flamegraphs
 
 Plain single-VM Lua — the native C chain (`_libc_start_main → main → luaV_execute → …`) is unwound and merged beneath the Lua frames:
@@ -87,7 +105,7 @@ Output format is determined by file extension:
 - `.txt` - collapsed stacks, compatible with [flamegraph.pl](https://github.com/brendangregg/FlameGraph)
 
 Each `record` file also gets a `<output>.meta.json` sidecar with tool version, target PID,
-spawn argv (null for attach), service filters, Lua layout and confirmation status, requested
+spawn argv (null for attach or JSON mode), service filters, Lua layout and confirmation status, requested
 sample rate, start time in Unix seconds, actual elapsed sampling time, and tick/stack counts.
 Child shutdown and output generation are excluded from that elapsed time. A sampling error
 still attempts to save the partial profile; the original sampling error remains the exit
@@ -218,7 +236,7 @@ Offline core extraction has fixed limits of 60 seconds, 1 GiB requested memory r
 presented as a measured capture. A core can contain a heap interrupted mid-update or
 damaged before the crash; extraction does not run GC or establish a leak verdict.
 
-`mem report` supports `--format text|html`; an explicit format overrides the extension.
+`mem report` supports `--format text|html|json`. An explicit format overrides the extension.
 Without `--format`, `.html`/`.htm` selects HTML and other paths/stdout use text. HTML embeds
 its styles and scripts and works offline, with service filters, search, a compact sortable
 object table, and row details for holding paths/examples. Module grouping

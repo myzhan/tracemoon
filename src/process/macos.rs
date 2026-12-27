@@ -1,13 +1,15 @@
 //! macOS-specific memory reader using Mach VM APIs
 
+use super::native_stack::macos::TaskPort;
 use crate::error::{Result, TracemoonError};
 use crate::process::reader::{map_read_error, ProcessMemoryReader};
-use read_process_memory::{CopyAddress, Pid as RpmPid, ProcessHandle};
+use read_process_memory::{CopyAddress, ProcessHandle};
 use remoteprocess::Pid;
 
 /// macOS memory reader using read-process-memory crate
 pub struct MacOSMemoryReader {
     handle: ProcessHandle,
+    _port: TaskPort,
 }
 
 impl MacOSMemoryReader {
@@ -16,21 +18,20 @@ impl MacOSMemoryReader {
     /// Note: This requires elevated privileges (sudo) on macOS due to
     /// task_for_pid restrictions.
     pub fn new(pid: Pid) -> Result<Self> {
-        let handle: ProcessHandle = (pid as RpmPid).try_into().map_err(|e: std::io::Error| {
-            let err_str = e.to_string();
-            if err_str.contains("Permission denied")
-                || err_str.contains("not permitted")
-                || err_str.contains("KERN_FAILURE")
-            {
+        // task_for_pid returns a Mach status, not errno. Keep the send
+        // right alive for exactly this reader's lifetime (also in MCP).
+        let port = TaskPort::acquire(pid).ok_or_else(|| {
+            if super::process_exists(pid) {
                 TracemoonError::PermissionDenied { pid }
-            } else if err_str.contains("No such process") || err_str.contains("ESRCH") {
-                TracemoonError::ProcessNotFound { pid }
             } else {
-                TracemoonError::Other(format!("Failed to attach to process {}: {}", pid, e))
+                TracemoonError::ProcessNotFound { pid }
             }
         })?;
-
-        Ok(Self { handle })
+        let handle = ProcessHandle::try_from(port.0)?;
+        Ok(Self {
+            handle,
+            _port: port,
+        })
     }
 }
 

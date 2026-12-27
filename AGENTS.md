@@ -278,6 +278,18 @@ relevant area.**
   tick denominators (`ticks`, `failed_ticks`, `sampled_stacks`, `success_rate`) from
   `Aggregator` instead of recomputing them.
 
+### Agent interface
+- See `docs/agents.md`. `src/agent.rs` wraps results once. In JSON mode reserve
+  stdout for the response and keep target stdout isolated. Partial captures
+  retain a usable artifact path even with a nonzero exit status.
+- `src/cpu.rs` interns structured frames directly from the walker. Keep each
+  tick's simultaneous observations and gaps together. Group Skynet coverage by
+  handle because labels can be registered after the first sample.
+- `src/memory/query.rs` reuses classified heaps. Service-private totals exclude
+  shared code. Compare groups across snapshots, never pointer identities.
+- `src/mcp.rs` serves preloaded files by session ID. Keep paths, spawn argv,
+  capture and output destinations outside the client-controlled tool surface.
+
 ### Symbol resolution PIE/bias math (`resolver.rs`)
 - Two bugs previously produced wrong names (e.g. "md5.lua calls getenv"). Both fixed; don't
   regress:

@@ -1,5 +1,7 @@
 //! Sampling coordinator for Lua profiling
 
+use crate::cpu::Collector;
+use serde_json::{json, Value};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -126,6 +128,7 @@ pub struct Sampler {
     native_unwinder: Option<NativeUnwinder>,
     symbol_resolver: SymbolResolver,
     aggregator: Aggregator,
+    collector: Option<Collector>,
     running: Arc<AtomicBool>,
     start_time: Instant,
     started_at: SystemTime,
@@ -186,7 +189,14 @@ impl Sampler {
         let symbol_resolver = SymbolResolver::new(pid);
         symbol_resolver.preload();
 
+        let collector = (config.options.json
+            || config
+                .output_file
+                .as_deref()
+                .is_some_and(|p| p.ends_with(".tprof")))
+        .then(|| Collector::new(&config.options));
         Ok(Self {
+            collector,
             target,
             config,
             reader,
@@ -220,6 +230,10 @@ impl Sampler {
         let result = self.run_inner();
         // Freeze the duration before child cleanup and output IO add unrelated time.
         self.elapsed = self.start_time.elapsed();
+        let meta = self.metadata(result.is_err());
+        if let Some(c) = &mut self.collector {
+            c.profile.metadata = meta;
+        }
         result
     }
 
@@ -241,11 +255,17 @@ impl Sampler {
         }
 
         let sample_interval = Duration::from_secs_f64(1.0 / self.config.sample_rate as f64);
-        let duration_limit = if self.config.duration > 0 {
+        let mut duration_limit = if self.config.duration > 0 {
             Some(Duration::from_secs(self.config.duration))
         } else {
             None
         };
+
+        if self.config.options.flag("timeout-ms") {
+            let timeout =
+                Duration::from_millis(self.config.options.number("timeout-ms", 1500) as u64);
+            duration_limit = Some(duration_limit.map_or(timeout, |d| d.min(timeout)));
+        }
 
         // Live `top` view refreshes on this cadence.
         let render_interval = Duration::from_secs(1);
@@ -282,7 +302,15 @@ impl Sampler {
 
             // Take a sample
             match self.sample() {
-                Ok(stacks) => self.aggregator.add_tick(stacks),
+                Ok(stacks) => {
+                    if let Some(c) = &mut self.collector {
+                        c.observe(
+                            sample_start.duration_since(self.start_time).as_micros() as u64,
+                            &stacks,
+                        );
+                    }
+                    self.aggregator.add_tick(stacks);
+                }
                 Err(TracemoonError::ProcessExited) => {
                     warn!("Target process exited");
                     break;
@@ -291,12 +319,19 @@ impl Sampler {
                     // A single failed sample is normal: we read a running process without
                     // stopping it, so torn reads happen. Keep going.
                     debug!("Sample failed: {:?}", e);
+                    if let Some(c) = &mut self.collector {
+                        c.observe(
+                            sample_start.duration_since(self.start_time).as_micros() as u64,
+                            &[],
+                        );
+                    }
                     self.aggregator.add_failed();
                 }
             }
 
             // Live `top` rendering.
-            if self.config.mode == RunMode::Top
+            if !self.config.options.json
+                && self.config.mode == RunMode::Top
                 && last_render.is_none_or(|t| t.elapsed() >= render_interval)
             {
                 self.render_top();
@@ -306,7 +341,10 @@ impl Sampler {
             // Sleep until next sample
             let elapsed = sample_start.elapsed();
             if elapsed < sample_interval {
-                thread::sleep(sample_interval - elapsed);
+                let wait = sample_interval - elapsed;
+                thread::sleep(duration_limit.map_or(wait, |d| {
+                    wait.min(d.saturating_sub(self.start_time.elapsed()))
+                }));
             }
         }
 
@@ -520,11 +558,81 @@ impl Sampler {
             // Prepend a synthetic per-service root frame.
             let mut stack = Vec::with_capacity(lua_frames.len() + 1);
             stack.extend(lua_frames);
-            stack.push(StackFrame::root(format!("[service:{}]", vm.label)));
+            let mut root = StackFrame::root(format!("[service:{}]", vm.label));
+            root.service_handle = Some(vm.handle);
+            stack.push(root);
             stacks.push(stack);
         }
 
         Ok(stacks)
+    }
+
+    fn metadata(&self, incomplete: bool) -> Value {
+        let agg = &self.aggregator;
+        let secs = self.elapsed.as_secs_f64();
+        let mut warnings = Vec::new();
+        if agg.sampled_stacks() == 0 {
+            warnings.push("NO_STACKS");
+        }
+        if agg.success_rate() < 90.0 {
+            warnings.push("LOW_TICK_COVERAGE");
+        }
+        if !self.layout_fixed.get() {
+            warnings.push("UNCONFIRMED_LAYOUT");
+        }
+        if self
+            .collector
+            .as_ref()
+            .is_some_and(|c| c.profile.truncated())
+        {
+            warnings.push("TIMELINE_TRUNCATED");
+        }
+        json!({"pid":self.pid(),"spawned":matches!(self.target,Target::Spawn(_)),
+            "service_selectors":self.config.services,"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
+            "skynet":matches!(self.mode,Mode::Skynet{..}),"lua_version":self.layout.get().version.as_str(),
+            "tool_version":env!("CARGO_PKG_VERSION"),"layout_confirmed":self.layout_fixed.get(),"incomplete":incomplete,
+            "started_at_unix_secs":self.started_at.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs_f64(),
+            "elapsed_secs":secs,"requested_hz":self.config.sample_rate,
+            "effective_hz":(secs>0.0).then(||agg.total_ticks() as f64/secs),
+            "ticks":agg.total_ticks(),"failed_ticks":agg.failed_ticks(),"sampled_stacks":agg.sampled_stacks(),
+            "success_pct":(agg.total_ticks()>0).then(||agg.success_rate()),"warnings":warnings})
+    }
+
+    fn finish(&self, run: Result<()>) -> Result<Value> {
+        let recording = self.config.mode == RunMode::Record;
+        let output = if recording {
+            self.generate_output()
+        } else {
+            Ok(())
+        };
+        let saved = recording && output.is_ok();
+        let result = finish_record(run, output);
+        if !self.config.options.json {
+            return result.map(|_| Value::Null);
+        }
+        let mut data = self
+            .collector
+            .as_ref()
+            .ok_or_else(|| TracemoonError::Other("Missing profile".into()))?
+            .profile
+            .query(&self.config.options, None)?;
+        if saved {
+            data["artifact"] = json!(self.config.output_file);
+        }
+        let result = result.and_then(|_| {
+            if self.aggregator.sampled_stacks() == 0 {
+                Err(TracemoonError::LuaStateNotFound)
+            } else {
+                Ok(())
+            }
+        });
+        match result {
+            Err(e) => Err(TracemoonError::Partial {
+                data: Box::new(data),
+                source: Box::new(e),
+            }),
+            Ok(()) => Ok(data),
+        }
     }
 
     /// Generate output
@@ -534,7 +642,13 @@ impl Sampler {
 
         let output_path = self.config.output_file.as_deref().unwrap_or("profile.txt");
 
-        if output_path.ends_with(".svg") {
+        if output_path.ends_with(".tprof") {
+            self.collector
+                .as_ref()
+                .ok_or_else(|| TracemoonError::Other("Missing profile".into()))?
+                .profile
+                .write(std::path::Path::new(output_path))?;
+        } else if output_path.ends_with(".svg") {
             let title = format!("tracemoon - {} ({:.1}s)", self.target_label(), duration);
             output
                 .write_flamegraph_file(output_path, &title)
@@ -556,16 +670,18 @@ impl Sampler {
         }
         .write(&format!("{}.meta.json", output_path))?;
 
-        output
-            .write_stats_stderr(duration)
-            .map_err(TracemoonError::Io)?;
+        if !self.config.options.quiet && !self.config.options.json {
+            output
+                .write_stats_stderr(duration)
+                .map_err(TracemoonError::Io)?;
+        }
 
         Ok(())
     }
 }
 
 /// Run the profiler by attaching to an existing PID.
-pub fn run_profiler(pid: Pid, config: Config) -> Result<()> {
+pub fn run_profiler(pid: Pid, config: Config) -> Result<Value> {
     let mut sampler = Sampler::new(Target::Attach(pid), config)?;
 
     // Setup Ctrl+C handler
@@ -574,12 +690,12 @@ pub fn run_profiler(pid: Pid, config: Config) -> Result<()> {
 
     // Run sampling loop
     let run_result = sampler.run();
-    finish_record(run_result, sampler.generate_output())
+    sampler.finish(run_result)
 }
 
 /// Run the profiler by spawning a child process and profiling from its start.
-pub fn run_profiler_spawn(argv: Vec<String>, mut config: Config) -> Result<()> {
-    let child = SpawnedChild::spawn(&argv)?;
+pub fn run_profiler_spawn(argv: Vec<String>, mut config: Config) -> Result<Value> {
+    let child = SpawnedChild::spawn(&argv, config.options.json)?;
     config.command = Some(argv);
 
     let mut sampler = Sampler::new(Target::Spawn(child), config)?;
@@ -596,7 +712,7 @@ pub fn run_profiler_spawn(argv: Vec<String>, mut config: Config) -> Result<()> {
         child.terminate();
     }
 
-    finish_record(run_result, sampler.generate_output())
+    sampler.finish(run_result)
 }
 
 fn service_selected(selectors: &[String], label: &str, handle: u32) -> bool {
@@ -623,11 +739,12 @@ fn finish_record(run: Result<()>, output: Result<()>) -> Result<()> {
 fn build_target(
     pid: Option<Pid>,
     argv: Option<Vec<String>>,
+    isolate: bool,
 ) -> Result<(Target, Option<Vec<String>>)> {
     match (pid, argv) {
         (Some(pid), None) => Ok((Target::Attach(pid), None)),
         (None, Some(argv)) => {
-            let child = SpawnedChild::spawn(&argv)?;
+            let child = SpawnedChild::spawn(&argv, isolate)?;
             Ok((Target::Spawn(child), Some(argv)))
         }
         (Some(_), Some(_)) => Err(TracemoonError::Config(
@@ -641,8 +758,8 @@ fn build_target(
 }
 
 /// Print a one-shot snapshot of the current stack(s) and exit (`dump` mode).
-pub fn run_dump(pid: Option<Pid>, argv: Option<Vec<String>>, mut config: Config) -> Result<()> {
-    let (target, spawned_argv) = build_target(pid, argv)?;
+pub fn run_dump(pid: Option<Pid>, argv: Option<Vec<String>>, mut config: Config) -> Result<Value> {
+    let (target, spawned_argv) = build_target(pid, argv, config.options.json)?;
     if let Some(argv) = spawned_argv {
         config.command = Some(argv);
     }
@@ -656,7 +773,8 @@ pub fn run_dump(pid: Option<Pid>, argv: Option<Vec<String>>, mut config: Config)
 
     // Retry until we get a non-empty snapshot or the deadline passes (spawned VMs and lazy
     // single-VM discovery may need a few ticks to warm up).
-    let deadline = Instant::now() + Duration::from_millis(1500);
+    let deadline = Instant::now()
+        + Duration::from_millis(sampler.config.options.number("timeout-ms", 1500) as u64);
     let mut stacks = Vec::new();
     loop {
         if let Ok(s) = sampler.capture_stacks() {
@@ -673,7 +791,9 @@ pub fn run_dump(pid: Option<Pid>, argv: Option<Vec<String>>, mut config: Config)
                 break;
             }
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(
+            Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
 
     sampler.terminate_child();
@@ -684,15 +804,19 @@ pub fn run_dump(pid: Option<Pid>, argv: Option<Vec<String>>, mut config: Config)
         return Err(TracemoonError::LuaStateNotFound);
     }
 
+    if sampler.config.options.json {
+        let meta = json!({"pid":sampler.pid(),"lua_version":sampler.layout.get().version.as_str(),"layout_confirmed":sampler.layout_fixed.get(),"skynet":matches!(sampler.mode,Mode::Skynet{..}),"stack_order":"root_to_leaf"});
+        return Ok(crate::cpu::dump(&sampler.config.options, meta, &stacks));
+    }
     let out = crate::output::dump::format(&stacks, &sampler.target_label(), sampler.pid());
     print!("{}", out);
 
-    Ok(())
+    Ok(Value::Null)
 }
 
 /// Live-updating terminal view of the hottest functions (`top` mode).
-pub fn run_top(pid: Option<Pid>, argv: Option<Vec<String>>, mut config: Config) -> Result<()> {
-    let (target, spawned_argv) = build_target(pid, argv)?;
+pub fn run_top(pid: Option<Pid>, argv: Option<Vec<String>>, mut config: Config) -> Result<Value> {
+    let (target, spawned_argv) = build_target(pid, argv, config.options.json)?;
     if let Some(argv) = spawned_argv {
         config.command = Some(argv);
     }
@@ -707,10 +831,10 @@ pub fn run_top(pid: Option<Pid>, argv: Option<Vec<String>>, mut config: Config) 
 
     sampler.terminate_child();
 
-    sampler.render_top();
-    run_result?;
-
-    Ok(())
+    if !sampler.config.options.json {
+        sampler.render_top();
+    }
+    sampler.finish(run_result)
 }
 
 /// Setup Ctrl+C signal handler

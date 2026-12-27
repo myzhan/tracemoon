@@ -62,6 +62,12 @@ impl Aggregator {
         *self.stacks.entry(key).or_insert(0) += 1;
     }
 
+    /// Import an offline histogram without pretending its counts are ticks.
+    pub fn import_stack(&mut self, labels: Vec<String>, count: u64) {
+        self.sampled_stacks += count;
+        *self.stacks.entry(labels).or_default() += count;
+    }
+
     /// Record a failed sampling tick.
     pub fn add_failed(&mut self) {
         self.total_ticks += 1;

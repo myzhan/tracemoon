@@ -13,6 +13,8 @@ OFF(CallInfo, previous, 16);
 OFF(CallInfo, u.l.savedpc, 32);
 OFF(CallInfo, callstatus, 60);
 OFF(Proto, source, 112);
+OFF(Proto, linedefined, 44);
+OFF(Proto, lastlinedefined, 48);
 OFF(Proto, lineinfo, 88);
 OFF(Proto, abslineinfo, 96);
 OFF(TString, shrlen, 11);

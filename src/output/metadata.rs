@@ -23,6 +23,7 @@ impl ProfileMetadata<'_> {
             .config
             .command
             .as_ref()
+            .filter(|_| !self.config.options.json)
             .map_or("null".into(), |args| string_array(args));
         let started_at = self
             .started_at
@@ -54,7 +55,15 @@ impl ProfileMetadata<'_> {
             agg.sampled_stacks(),
             agg.success_rate(),
         );
-        std::fs::write(path, json)
+        // Legacy sidecars can include arguments. Use a private atomic file.
+        use std::io::Write;
+        let parent = std::path::Path::new(path)
+            .parent()
+            .unwrap_or(std::path::Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(json.as_bytes())?;
+        tmp.persist(path).map_err(|e| e.error)?;
+        Ok(())
     }
 }
 

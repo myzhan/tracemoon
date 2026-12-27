@@ -216,6 +216,10 @@ impl<'a> Graph<'a> {
     }
 
     pub(super) fn path(&self, i: usize) -> Option<String> {
+        self.path_parts(i).map(|parts| parts.join(" → "))
+    }
+
+    fn path_parts(&self, i: usize) -> Option<Vec<String>> {
         let parents = if self.business_parents.contains_key(&i) {
             &self.business_parents
         } else {
@@ -225,7 +229,14 @@ impl<'a> Graph<'a> {
         let mut parts = Vec::new();
         for _ in 0..64 {
             let (parent, label) = parents.get(&current)?;
-            parts.push(label.clone());
+            // Split only the synthetic registry prefix. A captured table
+            // key may itself contain the human-readable path separator.
+            if parent.is_none() && self.business_parents.contains_key(&current) {
+                let module = label.strip_prefix("registry → [\"_LOADED\"] → ")?;
+                parts.extend([module.to_owned(), "[\"_LOADED\"]".into(), "registry".into()]);
+            } else {
+                parts.push(label.clone());
+            }
             if let Some(parent) = parent {
                 // A closure source is a holding clue, not an allocation site.
                 if self.heap.objects[*parent].kind == "Lua closure" {
@@ -234,12 +245,12 @@ impl<'a> Graph<'a> {
                 current = *parent;
             } else {
                 parts.reverse();
-                return Some(parts.join(" → "));
+                return Some(parts);
             }
         }
         parts.push("[path prefix omitted after 64 edges]".into());
         parts.reverse();
-        Some(parts.join(" → "))
+        Some(parts)
     }
 
     pub(super) fn reachable(&self, start: usize, budget: &mut usize) -> Option<u64> {
@@ -474,19 +485,26 @@ impl<'a> Graph<'a> {
     }
 
     pub(super) fn holding_paths(&self, i: usize) -> Vec<String> {
-        let mut paths = self.path(i).into_iter().collect::<Vec<_>>();
+        self.paths(i, 3)
+            .into_iter()
+            .map(|v| v.join(" → "))
+            .collect()
+    }
+
+    pub(super) fn paths(&self, i: usize, limit: usize) -> Vec<Vec<String>> {
+        let mut paths = self.path_parts(i).into_iter().collect::<Vec<_>>();
         for &(holder, e) in &self.incoming[i] {
+            if paths.len() >= limit {
+                break;
+            }
             let edge = &self.heap.objects[holder].edges[e];
             if edge.strength != Strength::Strong || self.heap.objects[holder].kind == "thread" {
                 continue;
             }
-            if let Some(path) = self.path(holder) {
-                let path = format!("{path} → {}", edge.label);
+            if let Some(mut path) = self.path_parts(holder) {
+                path.push(edge.label.clone());
                 if !paths.contains(&path) {
                     paths.push(path);
-                }
-                if paths.len() == 3 {
-                    break;
                 }
             }
         }

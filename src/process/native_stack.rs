@@ -323,7 +323,15 @@ pub mod macos {
     ///
     /// `task_for_pid` hands out a user reference on *every* call, and this runs once per
     /// sample tick — not releasing it leaks Mach port references at the sampling rate.
-    struct TaskPort(MachPort);
+    pub(crate) struct TaskPort(pub(crate) MachPort);
+
+    impl TaskPort {
+        pub(crate) fn acquire(pid: i32) -> Option<Self> {
+            let mut task = 0;
+            let kr = unsafe { task_for_pid(mach_task_self(), pid, &mut task) };
+            (kr == KERN_SUCCESS && task != 0).then(|| Self(task))
+        }
+    }
 
     impl Drop for TaskPort {
         fn drop(&mut self) {
@@ -367,13 +375,9 @@ pub mod macos {
         reader: &dyn ProcessMemoryReader,
     ) -> Result<Vec<NativeFrame>> {
         unsafe {
-            // Get task port for the target process
-            let mut task: MachPort = 0;
-            let kr = task_for_pid(mach_task_self(), pid.as_raw(), &mut task);
-            if kr != KERN_SUCCESS {
-                return Ok(Vec::new()); // Silently fail, native stack is optional
-            }
-            let task = TaskPort(task);
+            let Some(task) = TaskPort::acquire(pid.as_raw()) else {
+                return Ok(Vec::new());
+            };
 
             // Get threads
             let mut threads: *mut MachPort = std::ptr::null_mut();

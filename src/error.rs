@@ -2,6 +2,16 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum TracemoonError {
+    #[error("Incomplete heap capture saved; see snapshot diagnostics")]
+    Incomplete,
+
+    #[error("{source}")]
+    Partial {
+        data: Box<serde_json::Value>,
+        #[source]
+        source: Box<TracemoonError>,
+    },
+
     #[error("Failed to read process memory at address 0x{addr:x}: {source}")]
     MemoryRead {
         addr: usize,
