@@ -12,16 +12,17 @@ length/data fields, and removing `global_State.seed` moves `gcstate`. We check b
 sets independently and run the heap decoder against allocator dumps built with both Lua
 libraries. Do not replace the embedded Lua with stock Lua to make these checks pass.
 
-The CPU layout probe also uses stock Lua 5.5.0 headers at
-`a5522f06d2679b8f18534fd6a9968f7eb539dc31`. The build script extracts that revision
-from the Lua submodule's object database without changing its checkout. CI fetches the
-revision explicitly. In a shallow local clone, run `git -C tests/vendor/lua fetch origin v5.5.0`
-if the script warns about missing headers.
+The build script also extracts stock Lua 5.5.0 and 5.5.1 and a Skynet build with Lua
+5.5.1 from the submodules' object databases. The pins below leave both checkouts unchanged.
+On Linux, 5.5.1 aligns userdata values to 16 bytes. macOS arm64 fixtures use 8-byte
+alignment. Linux core decoding always follows the Linux layout.
 
 ## Setup and build
 
 ```bash
 git submodule update --init tests/vendor/lua tests/vendor/skynet
+git -C tests/vendor/lua fetch origin a5522f06d2679b8f18534fd6a9968f7eb539dc31 7579fc9d7ed90240487251dfb69168f8e64e9294
+git -C tests/vendor/skynet fetch origin 12a5e47eafb8ed93115ffe9ac776aec5d59655b3
 bash tests/build-vendor.sh
 ```
 
@@ -39,18 +40,23 @@ system Lua interpreter, external skynet checkout, sockets, or third-party servic
 
 ## Portable decoder tests
 
-After building, enable the two real-allocator fixtures on Linux or macOS:
+After building, enable the five real-allocator fixtures on Linux or macOS:
 
 ```bash
 TRACEMOON_HEAP_FIXTURE="$PWD/target/test-vendor/heap-fixture" \
 TRACEMOON_SKYNET_HEAP_FIXTURE="$PWD/target/test-vendor/heap-fixture-skynet" \
+TRACEMOON_HEAP_FIXTURE_55="$PWD/target/test-vendor/heap-fixture-lua55" \
+TRACEMOON_HEAP_FIXTURE_551="$PWD/target/test-vendor/heap-fixture-lua551" \
+TRACEMOON_SKYNET_HEAP_FIXTURE_55="$PWD/target/test-vendor/heap-fixture-skynet55" \
 cargo test --all-targets
 ```
 
 These fixtures export their own allocated regions for an offline reader. They verify real
 objects and paths without requiring ptrace or macOS `task_for_pid`. Without these variables,
 the ordinary fast unit suite remains usable without fetching/building the vendors. CI always
-sets both variables; a missing or broken fixture is a failure there.
+sets all five variables. A missing or broken fixture fails the job. Each Lua 5.5 fixture
+also exports the size of every object on the GC lists using the runtime's own size helpers.
+The Rust tests compare these sizes and addresses with the decoded graph.
 
 ## Real-process integration tests (Linux)
 
@@ -87,7 +93,8 @@ and immutable-only recovery. The stock Lua real-allocator export is also wrapped
 to exercise automatic VM discovery and ownership reports on macOS (this wrapper is not
 a kernel/GDB-generated core).
 
-Linux integration additionally requires `gdb`. A test-only module raises SIGABRT after
+Linux integration covers stock Lua 5.4.7 and 5.5.0 plus Skynet with 5.4.7 and 5.5.1.
+It additionally requires `gdb`. A test-only module raises SIGABRT after
 the plain Lua fixture or both real skynet services initialize. GDB, as the target's parent,
 saves a real core and kills/reaps the target; the tests then run `mem report` directly on
 that core, checking text/HTML business paths and skynet service filtering. These tests

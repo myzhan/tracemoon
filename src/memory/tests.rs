@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use super::capture::{BudgetReader, DiscoveredHeap};
 use super::snapshot::{Edge, Heap, Object, Role, Snapshot, Strength};
 use super::*;
+use crate::lua::LuaVersion;
 use crate::process::reader::testing::WindowReader;
 use crate::process::ProcessMemoryReader;
 
@@ -82,6 +83,94 @@ fn base_image() -> WindowReader {
 }
 
 #[test]
+fn lua55_array_values_are_reversed_but_tags_and_labels_are_forward() {
+    let abi = layout::HeapLayout::lua55();
+    let main = 0x1000 + 1416;
+    let count = 8195;
+    for array in [0x20000usize, 0x1200] {
+        let mut image = WindowReader::new(0x1000, 0x23000);
+        image.write_u64(0x1000 + layout::REGISTRY, 0x2000);
+        image.write_u8(0x1000 + layout::REGISTRY + 8, 0x45);
+        image.write_u64(0x1000 + 112, 0x2000);
+        image.write_u64(0x1000 + abi.memerr, 0x4000);
+        image.write_u64(main, 0x4000);
+        image.write_u8(main + 8, 8);
+        image.write_u64(main + layout::GLOBAL, 0x1000);
+        image.write_u64(0x2000, main as u64);
+        image.write_u8(0x2008, 5);
+        image.write_u8(0x200a, 64);
+        image.write_i32(0x200c, count);
+        image.write_u64(0x2010, array as u64);
+        image.write_u8(0x4008, 4);
+        image.write_u8(0x400b, 3);
+        image.write(0x4018, b"err");
+        if array == 0x20000 {
+            for i in [0, 8191, 8192, 8194] {
+                image.write_u64(array - 8 * (i + 1), 0x4000);
+                image.write_u8(array + 4 + i, 0x44);
+            }
+        }
+        let r = reader(image);
+        let mut s = snapshot();
+        s.lua_version = "5.5".into();
+        s.lua_abi = abi.abi.into();
+        let heaps = capture::discover(&r, 123, None, &[], Some(main), abi, &mut s).unwrap();
+        capture::collect(&r, heaps, &mut s, 100, 100, abi);
+        if array == 0x1200 {
+            assert!(s.incomplete && s.diagnostics.iter().any(|e| e.contains("underflow")));
+            continue;
+        }
+        assert!(!s.incomplete, "{:?}", s.diagnostics);
+        let table = &s.heaps[0].objects[0];
+        assert_eq!(table.shallow_bytes, 48 + count as u64 * 9 + 4);
+        assert_eq!(
+            table
+                .edges
+                .iter()
+                .map(|e| e.label.as_str())
+                .collect::<Vec<_>>(),
+            ["[1]", "[8192]", "[8193]", "[8195]"]
+        );
+        assert!(table.edges.iter().all(|e| e.target == 0x4000));
+    }
+}
+
+#[test]
+fn heap_version_must_be_unambiguous() {
+    use layout::HeapLayout;
+    use HeapVersion::*;
+    assert!(HeapLayout::resolve(None, None, false).is_err());
+    assert!(HeapLayout::resolve(Some(V54), Some(V55), false).is_err());
+    assert_eq!(
+        HeapLayout::resolve(Some(V55), None, true).unwrap().abi,
+        "skynet-lua55"
+    );
+    let mut v = None;
+    HeapVersion::scan(&mut v, b"Lua 5.5.1\0Lua 5.5").unwrap();
+    assert_eq!(v, Some(V551));
+    assert_eq!(
+        HeapLayout::resolve(Some(V55), v, false)
+            .unwrap()
+            .user_values,
+        Some(48)
+    );
+    assert!(HeapVersion::scan(&mut v, b"Lua 5.5.0").is_err());
+    assert!(HeapVersion::scan(&mut None, b"Lua 5.5.10").is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("core");
+    core::fixture(
+        &input,
+        &[(0x1000, b"Lua 5.4 Lua 5.5".to_vec(), 4096, 4)],
+        &[],
+    );
+    let error = core::read(&input, &Default::default()).unwrap_err();
+    assert!(
+        error.to_string().contains("conflicting Lua versions"),
+        "{error}"
+    );
+}
+
+#[test]
 fn skynet_discovery_keeps_readable_heaps_and_flags_missing_slots() {
     // Include a native service and an empty slot. Neither is a failed Lua read.
     struct Services {
@@ -127,7 +216,16 @@ fn skynet_discovery_keeps_readable_heaps_and_flags_missing_slots() {
         }
         let r = reader(Services { image, missing });
         let mut s = snapshot();
-        let heaps = capture::discover_ranges(&r, &[], Some(0x5000), &[], None, &mut s).unwrap();
+        let heaps = capture::discover_ranges(
+            &r,
+            &[],
+            Some(0x5000),
+            &[],
+            None,
+            layout::HeapLayout::skynet54(),
+            &mut s,
+        )
+        .unwrap();
         assert!(heaps.contains_key(&0x1000));
         assert_eq!(
             heaps.contains_key(&0x9000),
@@ -184,7 +282,7 @@ fn core_input_discovers_a_vm_and_renders_reports_without_a_pid_or_conversion() {
     let bytes = base_image().read_memory(0x1000, 0x10000).unwrap();
     core::fixture(&input, &[(0x1000, bytes, 0x10000, 6)], &[]);
     let options = core::Options {
-        lua54: true,
+        version: Some(HeapVersion::V54),
         ..Default::default()
     };
     let s = core::read(&input, &options).unwrap();
@@ -643,6 +741,14 @@ fn snapshot_roundtrip_is_portable_and_rejects_unknown_schemas() {
         analyze::report(&s, 10, None),
         analyze::report(&decoded, 10, None)
     );
+    let mut legacy = serde_json::to_value(&s).unwrap();
+    legacy.as_object_mut().unwrap().remove("lua_abi");
+    std::fs::write(&path, legacy.to_string()).unwrap();
+    assert_eq!(Snapshot::read(&path).unwrap().lua_abi, "lua54");
+    s.lua_version = "5.5".into();
+    s.write(&path).unwrap();
+    assert!(Snapshot::read(&path).is_err());
+    s.lua_version = "5.4".into();
     s.schema_version = 99;
     s.write(&path).unwrap();
     assert!(Snapshot::read(&path).is_err());
@@ -782,7 +888,7 @@ fn memory_cli_validates_limits_targets_and_versions() {
     for args in [
         vec!["mem", "capture", "-p", "0"],
         vec!["mem", "capture", "-p", "123", "--max-edges", "0"],
-        vec!["mem", "capture", "-p", "123", "--lua-version", "5.5"],
+        vec!["mem", "capture", "-p", "123", "--lua-version", "5.3"],
         vec!["mem", "capture", "-p", "123", "--", "lua"],
         vec!["mem", "report", "heap.tmoon", "--top", "101"],
     ] {
@@ -802,6 +908,8 @@ fn memory_cli_validates_limits_targets_and_versions() {
         ".logger",
         "--service",
         ":01000012",
+        "--lua-version",
+        "5.5",
     ]
     .map(String::from);
     let config = crate::config::Config::from_args(&args).unwrap();
@@ -810,6 +918,13 @@ fn memory_cli_validates_limits_targets_and_versions() {
         panic!("capture expected")
     };
     assert_eq!(options.services, [".logger", ":01000012"]);
+    assert_eq!(options.version, Some(HeapVersion::V55));
+    let args = ["tracemoon", "mem", "report", "core", "--lua-version", "5.5"].map(String::from);
+    let config = crate::config::Config::from_args(&args).unwrap();
+    let MemoryCommand::Report { core, .. } = config.memory.unwrap() else {
+        panic!("report expected")
+    };
+    assert_eq!(core.version, Some(HeapVersion::V55));
 }
 
 /// Optional real-header/real-allocator fixture, enabled by the developer or CI.
@@ -830,6 +945,36 @@ fn real_skynet_allocator_dump_has_business_paths_and_no_missing_objects() {
     assert_allocator_fixture(fixture, layout::HeapLayout::skynet54());
 }
 
+#[test]
+fn real_lua55_allocator_dump() {
+    if let Ok(path) = std::env::var("TRACEMOON_HEAP_FIXTURE_55") {
+        assert_allocator_fixture(path, layout::HeapLayout::lua55());
+    }
+}
+#[test]
+fn real_skynet55_allocator_dump() {
+    if let Ok(path) = std::env::var("TRACEMOON_SKYNET_HEAP_FIXTURE_55") {
+        assert_allocator_fixture(path, native_551_layout(true));
+    }
+}
+
+fn native_551_layout(skynet: bool) -> layout::HeapLayout {
+    // macOS arm64 fixtures use an 8-byte aligned long double. Linux ELF
+    // targets always use the Linux ABI, even when decoded on that host.
+    let release = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        HeapVersion::V550
+    } else {
+        HeapVersion::V551
+    };
+    layout::HeapLayout::resolve(Some(release), None, skynet).unwrap()
+}
+
+#[test]
+fn real_lua551_allocator_dump() {
+    if let Ok(path) = std::env::var("TRACEMOON_HEAP_FIXTURE_551") {
+        assert_allocator_fixture(path, native_551_layout(false));
+    }
+}
 fn assert_allocator_fixture(fixture: String, heap_layout: layout::HeapLayout) {
     struct Regions(Vec<(usize, Vec<u8>)>);
     impl ProcessMemoryReader for Regions {
@@ -882,7 +1027,11 @@ fn assert_allocator_fixture(fixture: String, heap_layout: layout::HeapLayout) {
         let mut core_snapshot = core::read(
             &input,
             &core::Options {
-                lua54: true,
+                version: Some(match heap_layout.version {
+                    LuaVersion::Lua54 => HeapVersion::V54,
+                    LuaVersion::Lua55 if heap_layout.user_values == Some(48) => HeapVersion::V551,
+                    LuaVersion::Lua55 => HeapVersion::V550,
+                }),
                 ..Default::default()
             },
         )
@@ -895,10 +1044,52 @@ fn assert_allocator_fixture(fixture: String, heap_layout: layout::HeapLayout) {
     }
     let r = reader(Regions(regions));
     let mut s = snapshot();
-    let heaps = capture::discover(&r, 123, None, &[], Some(state), &mut s).unwrap();
+    s.lua_version = heap_layout.version.to_string();
+    s.lua_abi = heap_layout.abi.into();
+    let heaps = capture::discover(&r, 123, None, &[], Some(state), heap_layout, &mut s).unwrap();
     capture::collect(&r, heaps, &mut s, 100_000, 100_000, heap_layout);
     analyze::classify(&mut s);
     assert!(!s.incomplete, "{:?}", s.diagnostics);
+    if heap_layout.version == LuaVersion::Lua55 {
+        let mut expected = BTreeMap::new();
+        while offset < data.len() {
+            let addr = word(&data, &mut offset);
+            let bytes = word(&data, &mut offset);
+            assert!(expected.insert(addr, bytes).is_none());
+        }
+        for o in &s.heaps[0].objects {
+            assert_eq!(
+                Some(o.shallow_bytes),
+                expected.remove(&o.address),
+                "{} at {:x}: {}",
+                o.kind,
+                o.address,
+                o.summary
+            );
+        }
+        assert!(
+            expected.is_empty(),
+            "objects missing from capture: {expected:?}"
+        );
+        assert!(s.heaps[0]
+            .objects
+            .iter()
+            .any(|o| o.summary.contains("external literal")));
+        let path = dir.path().join("sample.tmoon");
+        s.write(&path).unwrap();
+        let reloaded = load_snapshot(&path).unwrap();
+        assert_eq!(reloaded.lua_abi, heap_layout.abi);
+    }
+    let array = s.heaps[0]
+        .objects
+        .iter()
+        .find(|o| o.preview.iter().any(|v| v == "[2] → \"short\""))
+        .unwrap();
+    assert_eq!(array.entries, 5);
+    assert!(array
+        .edges
+        .iter()
+        .any(|e| e.label == "[4]" && e.role == Role::ArrayValue));
     let report = analyze::report(&s, 100, None);
     assert!(report.contains("player.cache"), "{report}");
     assert!(report.contains("sessions"), "{report}");
@@ -985,7 +1176,16 @@ fn write_cooperative_skynet_preview_snapshot() {
         snapshot.pid = pid;
         snapshot.captured_unix_secs = time;
         let r = reader(Regions(regions));
-        let mut heaps = capture::discover(&r, pid, None, &[], Some(state), &mut snapshot).unwrap();
+        let mut heaps = capture::discover(
+            &r,
+            pid,
+            None,
+            &[],
+            Some(state),
+            layout::HeapLayout::skynet54(),
+            &mut snapshot,
+        )
+        .unwrap();
         assert_eq!(heaps.len(), 1);
         let discovered = heaps.values_mut().next().unwrap();
         discovered.services = vec![format!("trace_{name} ({handle:08x})")];

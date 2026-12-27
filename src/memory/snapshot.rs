@@ -132,9 +132,17 @@ impl Snapshot {
             ));
         }
         let snapshot: Self = serde_json::from_reader(BufReader::new(file)).map_err(json_error)?;
-        if snapshot.schema_version != 1 || snapshot.lua_version != "5.4" {
+        let supported = matches!(
+            (snapshot.lua_version.as_str(), snapshot.lua_abi.as_str()),
+            ("5.4", "lua54" | "skynet-lua54")
+                | (
+                    "5.5",
+                    "lua55" | "skynet-lua55" | "lua55-uv48" | "skynet-lua55-uv48"
+                )
+        );
+        if snapshot.schema_version != 1 || !supported {
             return Err(TracemoonError::Config(
-                "Unsupported heap snapshot schema or Lua version".into(),
+                "Unsupported heap snapshot schema or Lua version/ABI".into(),
             ));
         }
         for heap in &snapshot.heaps {

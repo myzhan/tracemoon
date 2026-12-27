@@ -41,7 +41,7 @@ skynet — each service's Lua VM is rendered under its own `[service:name]` root
 - **skynet multi-VM** - enumerates every service's Lua VM and renders each under a `[service:name]` root frame
 - **Mixed stacks** - captures both Lua and native C call stacks, merged together (single-VM mode). On Linux x86_64 the native chain (`luaV_execute → … → main`) is unwound via libunwind; in spawn mode this works without root
 - **Three output modes** - `record` (flamegraph/collapsed file), `dump` (one-shot stack snapshot), and `top` (live hottest-functions view), à la py-spy
-- **Lua heap ownership** - Linux Lua 5.4 whole-process captures, portable offline reports,
+- **Lua heap ownership** - Linux Lua 5.4/5.5 whole-process captures, portable offline reports,
   large objects, module fields and upvalue holding paths, with bounded capture budgets
 - **Symbol resolution** - resolves C function names from Mach-O/ELF symbol tables (ELF *and* Mach-O load-base math, including `__PAGEZERO` and the Mach-O `_` symbol prefix)
 - **Lua debug info** - extracts the source chunk and current line for every Lua frame; only the main chunk is named (`main`), because Lua records no function names (see [How It Works](#how-it-works))
@@ -73,7 +73,7 @@ SUBCOMMANDS:
   record         Record a profile to a flamegraph / collapsed file
   dump           Print a one-shot snapshot of the current stack(s) and exit
   top            Live-updating terminal view of the hottest functions
-  mem capture    Pause a Linux Lua 5.4 process and save its heap graph
+  mem capture    Pause a Linux Lua 5.4/5.5 process and save its heap graph
   mem report     Analyze a heap snapshot or Linux ELF core offline
   mem inspect    Show one captured object's holding paths and preview
 
@@ -161,14 +161,14 @@ reads the target (even for a child we spawned).
 
 ## Memory analysis
 
-Capture a single Lua 5.4 heap snapshot on 64-bit Linux:
+Capture a Lua 5.4 or 5.5 heap snapshot on 64-bit Linux.
 
 ```bash
 sudo tracemoon mem capture -p 12345 -o heap.tmoon
 sudo tracemoon mem capture -p 12345 --service :01000012 -o player.tmoon
 
 # Spawn a target, allow initialization, capture, then terminate that child.
-tracemoon mem capture --startup-ms 500 -o heap.tmoon -- lua5.4 app.lua
+tracemoon mem capture --startup-ms 500 -o heap.tmoon -- lua5.5 app.lua
 
 # Analyze saved data after the target has resumed or exited; also works on macOS.
 tracemoon mem report heap.tmoon --top 20 -o heap-report.txt
@@ -227,10 +227,13 @@ PIE relocation comes from the core's `AT_PHDR` or `NT_FILE` mappings. Dumped exe
 notes are compared when available to reject a mismatched build. Only omitted immutable
 bytes from the explicitly supplied binary can be recovered; shared-library recovery is
 not yet supported. Missing heap pages and decoding failures produce an incomplete report.
-If Lua version detection is unavailable, `--lua-version 5.4` asserts a verified version;
-`--state 0x...` optionally selects a known single-VM state. `mem inspect` accepts the same
-core input and `--exe`. Lua 5.5 heaps, compressed cores, and macOS Mach-O cores are not
-supported. Export a systemd-managed core with `coredumpctl dump -o core.dump` first.
+For a verified target with missing version markers, supply `--lua-version 5.4`,
+`--lua-version 5.5.0` or `--lua-version 5.5.1` to capture or core analysis.
+`--lua-version 5.5` accepts either patch level. When only the minor version is known,
+userdata with user values makes the report incomplete because the alignment changed in 5.5.1.
+Conflicting version markers cause an error. `--state 0x...` selects a known single-VM state.
+`mem inspect` accepts the same core input and `--exe`. Compressed cores and macOS Mach-O
+cores are unsupported. Export a systemd-managed core with `coredumpctl dump -o core.dump` first.
 Offline core extraction has fixed limits of 60 seconds, 1 GiB requested memory reads,
 1 million objects and 2 million edges. Unknown original PID/time/pause metadata is not
 presented as a measured capture. A core can contain a heap interrupted mid-update or
@@ -242,8 +245,11 @@ its styles and scripts and works offline, with service filters, search, a compac
 object table, and row details for holding paths/examples. Module grouping
 is a presentation heuristic; completeness and conservative GC semantics remain visible.
 
-Initial capture support is **64-bit Lua 5.4** and **skynet v1.8.0's patched Lua 5.4.7**,
-not Lua 5.5 or LuaJIT. The `H` symbol selects the skynet ABI, which is recorded in snapshots.
+Heap decoding supports **64-bit Lua 5.4, 5.5.0 and 5.5.1**. The [tested builds](tests/README.md)
+include Skynet with embedded Lua 5.4.7 and 5.5.1. The `H` symbol selects the Skynet ABI.
+Snapshots record `lua_version` and `lua_abi`. Older 5.4 snapshots remain readable.
+`mem diff` requires matching ABIs. LuaJIT and custom layouts are unsupported.
+Lua 5.5 external string buffers and fixed bytecode arrays are excluded from heap totals.
 Weak/conditional references are identified conservatively; ephemeron convergence
 and finalization semantics are not fully modeled. “Unconfirmed reachable” does not mean
 “garbage” or “leak.” Object totals exclude native pointees, allocator overhead, global state

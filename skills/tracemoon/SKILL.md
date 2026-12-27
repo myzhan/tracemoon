@@ -1,6 +1,6 @@
 ---
 name: tracemoon
-description: Profile Lua 5.4/5.5 and Skynet with tracemoon, locate sampled hot lines and callers, or investigate Lua 5.4 heap ownership from .tprof, .tmoon and Linux ELF cores. Use for performance diagnosis, service comparisons, and reference paths.
+description: Profile Lua 5.4/5.5 and Skynet with tracemoon, locate sampled hot lines and callers, or investigate Lua 5.4/5.5 heap ownership from .tprof, .tmoon and Linux ELF cores. Use for performance diagnosis, service comparisons, and reference paths.
 ---
 
 # tracemoon

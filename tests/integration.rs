@@ -19,6 +19,17 @@ fn root() -> &'static Path {
 struct Vendors {
     lua: PathBuf,
     skynet: PathBuf,
+    lua55: PathBuf,
+    skynet55: PathBuf,
+}
+impl Vendors {
+    fn paths(&self, lua55: bool) -> (&Path, &Path) {
+        if lua55 {
+            (&self.lua55, &self.skynet55)
+        } else {
+            (&self.lua, &self.skynet)
+        }
+    }
 }
 
 fn vendors() -> &'static Vendors {
@@ -36,6 +47,21 @@ fn vendors() -> &'static Vendors {
                     })
                     .trim(),
             );
+            if let Some(revision) = match name {
+                "lua55" => Some("a5522f06d2679b8f18534fd6a9968f7eb539dc31"),
+                "skynet55" => Some("12a5e47eafb8ed93115ffe9ac776aec5d59655b3"),
+                _ => None,
+            } {
+                assert!(
+                    directory
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .contains(revision),
+                    "stale {name} build"
+                );
+                return directory;
+            }
             let revision = Command::new("git")
                 .arg("-C")
                 .arg(root().join(format!("tests/vendor/{name}")))
@@ -57,6 +83,8 @@ fn vendors() -> &'static Vendors {
         let vendors = Vendors {
             lua: built("lua"),
             skynet: built("skynet"),
+            lua55: built("lua55"),
+            skynet55: built("skynet55"),
         };
         assert!(vendors.lua.join("lua").is_file());
         assert!(vendors.skynet.join("skynet").is_file());
@@ -128,28 +156,36 @@ fn tracer(skynet: bool) -> Command {
 }
 
 fn target(command: &mut Command, skynet: bool) {
+    versioned_target(command, skynet, false);
+}
+fn versioned_target(command: &mut Command, skynet: bool, lua55: bool) {
+    let (lua_dir, sky_dir) = vendors().paths(lua55);
+    if skynet {
+        command.current_dir(sky_dir);
+    }
     command.arg("--");
     if skynet {
         command
-            .arg(vendors().skynet.join("skynet"))
+            .arg(sky_dir.join("skynet"))
             .arg(root().join("tests/fixtures/skynet/config"));
     } else {
         command
-            .arg(vendors().lua.join("lua"))
+            .arg(lua_dir.join("lua"))
             .arg(root().join("tests/fixtures/plain.lua"));
     }
 }
 
-fn core_report(skynet: bool) {
+fn core_report(skynet: bool, lua55: bool) {
+    let (lua_dir, sky_dir) = vendors().paths(lua55);
     let dir = tempfile::tempdir().unwrap();
     let core = dir.path().join("core.dump");
     let executable = if skynet {
-        vendors().skynet.join("skynet")
+        sky_dir.join("skynet")
     } else {
-        vendors().lua.join("lua")
+        lua_dir.join("lua")
     };
     let mut gdb = Command::new("gdb");
-    gdb.current_dir(if skynet { &vendors().skynet } else { root() })
+    gdb.current_dir(if skynet { sky_dir } else { root() })
         .env(
             "TRACEMOON_FIXTURE_DIR",
             root().join("tests/fixtures/skynet"),
@@ -231,7 +267,14 @@ fn core_report(skynet: bool) {
                 report.contains("trace_alpha") && report.contains("trace_beta"),
                 "{report}"
             );
-            assert!(report.contains("skynet-lua54"), "{report}");
+            assert!(
+                report.contains(if lua55 {
+                    "skynet-lua55"
+                } else {
+                    "skynet-lua54"
+                }),
+                "{report}"
+            );
         }
     }
     if skynet {
@@ -256,13 +299,13 @@ fn core_report(skynet: bool) {
 #[test]
 #[ignore = "requires built vendors and GDB; mandatory in Linux integration CI"]
 fn plain_lua_real_core_has_business_objects_and_reports() {
-    core_report(false);
+    core_report(false, false);
 }
 
 #[test]
 #[ignore = "requires built vendors and GDB; mandatory in Linux integration CI"]
 fn skynet_real_core_has_both_service_heaps_and_filtering() {
-    core_report(true);
+    core_report(true, false);
 }
 
 fn json(path: &Path) -> Value {
@@ -382,6 +425,10 @@ fn skynet_cpu_samples_have_two_real_services_and_filtering() {
 }
 
 fn capture(skynet: bool, service: Option<&str>) -> Value {
+    capture_version(skynet, service, false)
+}
+
+fn capture_version(skynet: bool, service: Option<&str>, lua55: bool) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("heap.tmoon");
     let mut command = tracer(skynet);
@@ -399,14 +446,20 @@ fn capture(skynet: bool, service: Option<&str>) -> Value {
     if let Some(service) = service {
         command.args(["--service", service]);
     }
-    target(&mut command, skynet);
+    versioned_target(&mut command, skynet, lua55);
     run(command);
     let snapshot = json(&path);
     assert_eq!(snapshot["incomplete"], false, "{}", snapshot["diagnostics"]);
     assert_eq!(
         snapshot["lua_abi"],
-        if skynet { "skynet-lua54" } else { "lua54" }
+        match (skynet, lua55) {
+            (false, false) => "lua54",
+            (true, false) => "skynet-lua54",
+            (false, true) => "lua55",
+            (true, true) => "skynet-lua55-uv48",
+        }
     );
+    assert_eq!(snapshot["lua_version"], if lua55 { "5.5" } else { "5.4" });
     let heaps = snapshot["heaps"].as_array().unwrap();
     assert!(!heaps.is_empty());
     let has_shared = heaps
@@ -523,4 +576,40 @@ fn skynet_heap_contains_two_service_heaps_and_supports_name_and_handle_filters()
         by_handle["heaps"][0]["services"],
         selected["heaps"][0]["services"]
     );
+}
+
+#[test]
+#[ignore = "requires pinned Lua 5.5 and Linux ptrace"]
+fn lua55_live_heap_and_reports() {
+    assert_eq!(
+        capture_version(false, None, true)["heaps"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+#[ignore = "requires pinned skynet 5.5 and Linux ptrace"]
+fn skynet55_live_heap_and_service_filter() {
+    capture_version(true, None, true);
+    let selected = capture_version(true, Some("trace_alpha"), true);
+    assert_eq!(selected["heaps"].as_array().unwrap().len(), 1);
+    assert!(selected["heaps"][0]["services"][0]
+        .as_str()
+        .unwrap()
+        .starts_with("trace_alpha"));
+}
+
+#[test]
+#[ignore = "requires pinned Lua 5.5 and GDB"]
+fn lua55_real_core_and_reports() {
+    core_report(false, true);
+}
+
+#[test]
+#[ignore = "requires pinned skynet 5.5 and GDB"]
+fn skynet55_real_core_and_reports() {
+    core_report(true, true);
 }

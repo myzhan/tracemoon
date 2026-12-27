@@ -40,7 +40,8 @@ jobs:
 
       - name: Build pinned Lua and skynet test vendors and ABI fixtures
         run: |
-          git -C tests/vendor/lua fetch --depth=1 origin a5522f06d2679b8f18534fd6a9968f7eb539dc31
+          git -C tests/vendor/lua fetch --depth=1 origin a5522f06d2679b8f18534fd6a9968f7eb539dc31 7579fc9d7ed90240487251dfb69168f8e64e9294
+          git -C tests/vendor/skynet fetch --depth=1 origin 12a5e47eafb8ed93115ffe9ac776aec5d59655b3
           bash tests/build-vendor.sh
 
       - name: cargo fmt
@@ -49,10 +50,13 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Unit tests with both Lua allocator fixtures
+      - name: Unit tests with all Lua allocator fixtures
         env:
           TRACEMOON_HEAP_FIXTURE: ${{ github.workspace }}/target/test-vendor/heap-fixture
           TRACEMOON_SKYNET_HEAP_FIXTURE: ${{ github.workspace }}/target/test-vendor/heap-fixture-skynet
+          TRACEMOON_HEAP_FIXTURE_55: ${{ github.workspace }}/target/test-vendor/heap-fixture-lua55
+          TRACEMOON_HEAP_FIXTURE_551: ${{ github.workspace }}/target/test-vendor/heap-fixture-lua551
+          TRACEMOON_SKYNET_HEAP_FIXTURE_55: ${{ github.workspace }}/target/test-vendor/heap-fixture-skynet55
         run: cargo test --all-targets
 
       - name: cargo build --release
@@ -77,7 +81,8 @@ jobs:
 
       - name: Build pinned test vendors
         run: |
-          git -C tests/vendor/lua fetch --depth=1 origin a5522f06d2679b8f18534fd6a9968f7eb539dc31
+          git -C tests/vendor/lua fetch --depth=1 origin a5522f06d2679b8f18534fd6a9968f7eb539dc31 7579fc9d7ed90240487251dfb69168f8e64e9294
+          git -C tests/vendor/skynet fetch --depth=1 origin 12a5e47eafb8ed93115ffe9ac776aec5d59655b3
           bash tests/build-vendor.sh
 
       # These tests invoke tracemoon's actual CLI and let it spawn its own targets,

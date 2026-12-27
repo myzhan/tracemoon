@@ -1,4 +1,4 @@
-//! Bounded Lua 5.4 heap capture. Only the stopped-process phase reads remote memory.
+//! Bounded Lua 5.4/5.5 heap capture. Only the stopped-process phase reads remote memory.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{
@@ -8,10 +8,10 @@ use std::sync::{
 use std::time::Instant;
 
 use crate::error::{Result, TracemoonError};
-use crate::lua::{LuaLayout, LuaVersion};
+use crate::lua::LuaLayout;
 use crate::process::{read_struct, ProcessMemoryReader, SkynetDiscovery};
 
-use super::layout as l;
+use super::layout::{self as l, at};
 use super::snapshot::{Edge, Heap, Object, Role, Snapshot, Strength};
 
 const MAX_SLOTS: usize = 4_000_000;
@@ -65,9 +65,6 @@ impl ProcessMemoryReader for BudgetReader {
     }
 }
 
-pub fn at(base: usize, offset: usize) -> usize {
-    base.saturating_add(offset)
-}
 fn bad(message: &str) -> TracemoonError {
     TracemoonError::Other(message.into())
 }
@@ -82,6 +79,7 @@ pub fn discover(
     h: Option<usize>,
     services: &[String],
     state: Option<usize>,
+    abi: l::HeapLayout,
     snapshot: &mut Snapshot,
 ) -> Result<BTreeMap<usize, DiscoveredHeap>> {
     let ranges = if h.is_none() && state.is_none() && services.is_empty() {
@@ -94,7 +92,7 @@ pub fn discover(
     } else {
         Vec::new()
     };
-    discover_ranges(r, &ranges, h, services, state, snapshot)
+    discover_ranges(r, &ranges, h, services, state, abi, snapshot)
 }
 
 /// Both live mappings and core PT_LOAD ranges use the same validated VM discovery.
@@ -104,13 +102,14 @@ pub fn discover_ranges(
     h: Option<usize>,
     services: &[String],
     state: Option<usize>,
+    abi: l::HeapLayout,
     snapshot: &mut Snapshot,
 ) -> Result<BTreeMap<usize, DiscoveredHeap>> {
     let mut heaps = BTreeMap::<usize, DiscoveredHeap>::new();
     let layout = if h.is_some() {
-        LuaLayout::for_skynet(LuaVersion::Lua54)
+        LuaLayout::for_skynet(abi.version)
     } else {
-        LuaLayout::for_version(LuaVersion::Lua54)
+        LuaLayout::for_version(abi.version)
     };
     if let Some(h) = h {
         let vms = SkynetDiscovery::new(r, &layout, h).enumerate(|message| {
@@ -127,7 +126,7 @@ pub fn discover_ranges(
             {
                 continue;
             }
-            let g = match valid_global(r, vm.lua_state_addr) {
+            let g = match valid_global(r, abi, vm.lua_state_addr) {
                 Ok(g) => g,
                 Err(e) => {
                     r.check()?;
@@ -144,7 +143,7 @@ pub fn discover_ranges(
         return Err(bad("--service requires a skynet target"));
     } else if let Some(state) = state {
         heaps.insert(
-            valid_global(r, state)?,
+            valid_global(r, abi, state)?,
             DiscoveredHeap {
                 services: vec!["single VM".into()],
                 active_threads: Vec::new(),
@@ -160,7 +159,7 @@ pub fn discover_ranges(
                 size,
                 |state| {
                     // A tag match alone is common in arbitrary process data.
-                    if let Ok(g) = valid_global(r, state) {
+                    if let Ok(g) = valid_global(r, abi, state) {
                         heaps.entry(g).or_insert_with(|| DiscoveredHeap {
                             services: vec!["single VM".into()],
                             active_threads: Vec::new(),
@@ -183,12 +182,12 @@ pub fn discover_ranges(
     Ok(heaps)
 }
 
-fn valid_global(r: &dyn ProcessMemoryReader, state: usize) -> Result<usize> {
+fn valid_global(r: &dyn ProcessMemoryReader, abi: l::HeapLayout, state: usize) -> Result<usize> {
     if read_struct::<u8>(r, at(state, 8))? != 8 {
         return Err(bad("Invalid Lua thread tag"));
     }
     let g = ptr(r, state, l::GLOBAL)?;
-    let main = ptr(r, g, l::MAIN_THREAD)?;
+    let main = abi.main_thread(r, g)?;
     if ptr(r, main, l::GLOBAL)? != g
         || read_struct::<u8>(r, at(main, 8))? != 8
         || read_struct::<u8>(r, at(g, l::REGISTRY + 8))? != 0x45
@@ -262,16 +261,19 @@ fn collect_heap(
     if let Some(target) = value_target(&d.r.read_memory(at(g, l::REGISTRY), 16)?)? {
         heap.roots.push(edge(target, "registry", Strength::Strong));
     }
-    for (off, label) in [
-        (l::MAIN_THREAD, "main thread"),
-        (l::MEMERR, "runtime memory-error string"),
-    ] {
-        heap.roots
-            .push(edge(ptr(d.r, g, off)? as u64, label, Strength::Strong));
-    }
+    heap.roots.push(edge(
+        d.layout.main_thread(d.r, g)? as u64,
+        "main thread",
+        Strength::Strong,
+    ));
+    heap.roots.push(edge(
+        ptr(d.r, g, d.layout.memerr)? as u64,
+        "runtime memory-error string",
+        Strength::Strong,
+    ));
     for (base, count, name) in [
-        (l::TM_NAMES, 25, "runtime tag name"),
-        (l::METATABLES, 9, "runtime type metatable"),
+        (d.layout.tm_names, 25, "runtime tag name"),
+        (d.layout.metatables, 9, "runtime type metatable"),
     ] {
         for i in 0..count {
             let target = ptr(d.r, g, base + i * 8)?;
@@ -368,7 +370,9 @@ fn value_target(bytes: &[u8]) -> Result<Option<u64>> {
     match bytes[8] {
         0 | 16 | 32 | 1 | 17 | 2 | 3 | 19 | 22 => Ok(None),
         0x44 | 0x54 | 0x45 | 0x46 | 0x66 | 0x47 | 0x48 => Ok(Some(bits(bytes))),
-        _ => Err(bad("Invalid TValue tag in object references")),
+        tag => Err(bad(&format!(
+            "Invalid TValue tag {tag:#x} in object references"
+        ))),
     }
 }
 
@@ -407,17 +411,13 @@ impl Decoder<'_> {
             return Ok(s.clone());
         }
         let tag = read_struct::<u8>(self.r, at(addr, 8))?;
-        if tag != 4 && tag != 20 {
-            return Err(bad("Invalid string tag"));
-        }
-        let len = if tag == 4 {
-            read_struct::<u8>(self.r, at(addr, l::STRING_SHORT_LENGTH))? as usize
-        } else {
-            ptr(self.r, addr, self.layout.string_length)?
-        };
-        let bytes = self
-            .r
-            .read_memory(at(addr, self.layout.string_data), len.min(STRING_PREVIEW))?;
+        let info = self.layout.string(self.r, addr, tag)?;
+        self.cache_string(addr, &info)
+    }
+
+    fn cache_string(&mut self, addr: usize, info: &l::StringInfo) -> Result<String> {
+        let len = info.length;
+        let bytes = self.r.read_memory(info.data, len.min(STRING_PREVIEW))?;
         let mut text = String::from_utf8_lossy(&bytes).into_owned();
         if len > STRING_PREVIEW {
             text.push('…');
@@ -446,7 +446,9 @@ impl Decoder<'_> {
 
     fn values(&mut self, o: &mut Object, base: usize, count: usize, label: &str) -> Result<()> {
         self.slots(base, count, 16, |this, bytes, i| {
-            if let Some(target) = value_target(bytes)? {
+            if let Some(target) =
+                value_target(bytes).map_err(|e| bad(&format!("{label}[{i}]: {e}")))?
+            {
                 this.add(o, target, &format!("{label}[{i}]"))?;
             }
             Ok(())
@@ -501,15 +503,14 @@ impl Decoder<'_> {
         match tag {
             4 | 20 => {
                 o.kind = "string".into();
-                let len = if tag == 4 {
-                    read_struct::<u8>(self.r, at(addr, l::STRING_SHORT_LENGTH))? as u64
-                } else {
-                    ptr(self.r, addr, self.layout.string_length)? as u64
+                let info = self.layout.string(self.r, addr, tag)?;
+                let len = info.length;
+                o.shallow_bytes = info.allocated;
+                let preview = match self.strings.get(&addr) {
+                    Some(text) => text.clone(),
+                    None => self.cache_string(addr, &info)?,
                 };
-                o.shallow_bytes = (self.layout.string_data as u64 + 1)
-                    .checked_add(len)
-                    .ok_or_else(|| bad("String size overflow"))?;
-                o.summary = format!("{len} bytes {:?}", self.string(addr)?);
+                o.summary = format!("{len} bytes {preview:?}");
             }
             5 => self.table(addr, &mut o)?,
             6 | 38 => {
@@ -546,7 +547,14 @@ impl Decoder<'_> {
                 o.kind = "userdata".into();
                 let n = read_struct::<u16>(self.r, at(addr, l::USER_COUNT))? as usize;
                 let len = ptr(self.r, addr, l::USER_LENGTH)? as u64;
-                let header = if n == 0 { 32 } else { 40 + n * 16 };
+                let values = if n == 0 {
+                    32
+                } else {
+                    self.layout.user_values.ok_or_else(|| {
+                        bad("Unknown userdata alignment. Supply --lua-version 5.5.0 or 5.5.1")
+                    })?
+                };
+                let header = values + n * 16;
                 o.shallow_bytes = len
                     .checked_add(header as u64)
                     .ok_or_else(|| bad("Userdata size overflow"))?;
@@ -555,7 +563,7 @@ impl Decoder<'_> {
                 o.metatable = ptr(self.r, addr, l::USER_META)? as u64;
                 let mt = o.metatable;
                 self.add(&mut o, mt, "metatable")?;
-                self.values(&mut o, at(addr, l::USER_VALUES), n, "uservalue")?;
+                self.values(&mut o, at(addr, values), n, "uservalue")?;
             }
             8 => {
                 o.kind = "thread".into();
@@ -563,7 +571,7 @@ impl Decoder<'_> {
                 let top = ptr(self.r, addr, l::THREAD_TOP)?;
                 let end = ptr(self.r, addr, l::THREAD_STACK_END)?;
                 if base == 0 && top == 0 && end == 0 {
-                    o.shallow_bytes = 208;
+                    o.shallow_bytes = self.layout.thread_size;
                 } else {
                     if top < base
                         || end < base
@@ -574,8 +582,8 @@ impl Decoder<'_> {
                     {
                         return Err(bad("Thread stack is inconsistent (possibly reallocating)"));
                     }
-                    let nci = read_struct::<u16>(self.r, at(addr, l::THREAD_NCI))? as u64;
-                    o.shallow_bytes = 208 + (end - base) as u64 + 80 + nci * 64;
+                    let nci = self.layout.call_infos(self.r, addr)?;
+                    o.shallow_bytes = self.layout.thread_size + (end - base) as u64 + 80 + nci * 64;
                     self.values(&mut o, base, (top - base) / 16, "stack slot")?;
                 }
                 let mut up = ptr(self.r, addr, l::THREAD_OPEN_UPVALUE)?;
@@ -624,7 +632,11 @@ impl Decoder<'_> {
         o.shallow_bytes = l::PROTO_SIZE;
         o.summary = self.source(addr)?;
         self.add(o, ptr(self.r, addr, l::PROTO_SOURCE)? as u64, "source")?;
+        let fixed = self.layout.fixed_proto(self.r, addr)?;
         for (length, offset, stride, label) in l::PROTO_ARRAYS {
+            if fixed && matches!(label, "code" | "lineinfo" | "abslineinfo") {
+                continue;
+            }
             let count = self.count(addr, length)?;
             o.shallow_bytes += (count * stride) as u64;
             if count == 0 {
@@ -644,45 +656,61 @@ impl Decoder<'_> {
         Ok(())
     }
 
+    fn array_entry(&mut self, o: &mut Object, bytes: &[u8], i: usize) -> Result<()> {
+        if bytes[8] & 15 == 0 {
+            return Ok(());
+        }
+        o.entries += 1;
+        let key = format!("[{}]", i + 1);
+        if let Some(target) = value_target(bytes)? {
+            self.table_edge(o, target, &key, Role::ArrayValue)?;
+        }
+        if o.preview.len() < PREVIEW {
+            o.preview.push(format!("{key} → {}", self.value(bytes)?));
+        }
+        Ok(())
+    }
+
+    // Lua 5.5 points at an unsigned hint between reversed 8-byte values
+    // and forward tags. Read both in chunks without allocating by capacity.
+    fn split_array(&mut self, o: &mut Object, array: usize, count: usize) -> Result<()> {
+        const BATCH: usize = 8192;
+        for first in (0..count).step_by(BATCH) {
+            let n = (count - first).min(BATCH);
+            let base = array
+                .checked_sub((first + n).saturating_mul(8))
+                .ok_or_else(|| bad("Table array address underflow"))?;
+            let values = self.r.read_memory(base, n * 8)?;
+            let tags = self.r.read_memory(at(at(array, 4), first), n)?;
+            for (j, (value, tag)) in values.as_chunks::<8>().0.iter().rev().zip(tags).enumerate() {
+                if j % 128 == 0 {
+                    self.r.check()?;
+                }
+                let mut slot = [0; 9];
+                slot[..8].copy_from_slice(value);
+                slot[8] = tag;
+                self.array_entry(o, &slot, first + j)?;
+            }
+        }
+        Ok(())
+    }
+
     fn table(&mut self, addr: usize, o: &mut Object) -> Result<()> {
         o.kind = "table".into();
-        let flags = read_struct::<u8>(self.r, at(addr, l::TABLE_FLAGS))?;
-        let limit = read_struct::<u32>(self.r, at(addr, l::TABLE_LIMIT))? as usize;
-        let array_count = if flags & 128 == 0 {
-            limit
-        } else {
-            limit
-                .checked_next_power_of_two()
-                .ok_or_else(|| bad("Table array overflow"))?
-        };
-        let log = read_struct::<u8>(self.r, at(addr, l::TABLE_LOG_NODES))?;
-        if log > 22 || array_count > MAX_SLOTS {
-            return Err(bad("Table capacity exceeds slot limit"));
-        }
-        // Dummy hash nodes are shared runtime storage, not allocated to each table.
-        let nodes = if ptr(self.r, addr, l::TABLE_LASTFREE)? == 0 {
-            0
-        } else {
-            1usize << log
-        };
-        o.shallow_bytes = l::TABLE_SIZE + (array_count * 16 + nodes * l::NODE_SIZE) as u64;
-        o.metatable = ptr(self.r, addr, l::TABLE_META)? as u64;
+        let info = self.layout.table(self.r, addr, MAX_SLOTS)?;
+        let array_count = info.array_count;
+        let nodes = info.nodes;
+        o.shallow_bytes = info.allocated;
+        o.metatable = ptr(self.r, addr, info.meta)? as u64;
         self.add(o, o.metatable, "metatable")?;
         let array = ptr(self.r, addr, l::TABLE_ARRAY)?;
-        self.slots(array, array_count, 16, |this, bytes, i| {
-            if bytes[8] & 15 == 0 {
-                return Ok(());
-            }
-            o.entries += 1;
-            let key = format!("[{}]", i + 1);
-            if let Some(target) = value_target(bytes)? {
-                this.table_edge(o, target, &key, Role::ArrayValue)?;
-            }
-            if o.preview.len() < PREVIEW {
-                o.preview.push(format!("{key} → {}", this.value(bytes)?));
-            }
-            Ok(())
-        })?;
+        if info.split_array {
+            self.split_array(o, array, array_count)?;
+        } else {
+            self.slots(array, array_count, 16, |this, bytes, i| {
+                this.array_entry(o, bytes, i)
+            })?;
+        }
         let base = ptr(self.r, addr, l::TABLE_NODE)?;
         self.slots(base, nodes, l::NODE_SIZE, |this, bytes, _| {
             if bytes[8] & 15 == 0 {

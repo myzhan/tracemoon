@@ -67,7 +67,7 @@ fn entries<const N: usize>(
         let n = batch.min(count - first);
         match read(first, n) {
             Ok(bytes) => {
-                for (i, entry) in bytes.chunks_exact(N).enumerate() {
+                for (i, entry) in bytes.as_chunks::<N>().0.iter().enumerate() {
                     visit(first + i, Ok(entry))?;
                 }
             }

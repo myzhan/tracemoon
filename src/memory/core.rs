@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use object::{Object, ObjectSymbol};
 
+use super::layout::HeapVersion;
 use crate::error::{Result, TracemoonError};
 use crate::process::ProcessMemoryReader;
 
@@ -18,7 +19,7 @@ use super::{capture, layout, snapshot};
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Options {
     pub exe: Option<PathBuf>,
-    pub lua54: bool,
+    pub version: Option<HeapVersion>,
     pub state: Option<usize>,
     pub services: Vec<String>,
 }
@@ -325,38 +326,24 @@ impl Image {
         Ok(h.map(|a| a as usize))
     }
 
-    fn detect_version(&self) -> Result<()> {
-        fn version(bytes: &[u8]) -> Option<bool> {
-            if bytes.windows(7).any(|s| s == b"Lua 5.5") {
-                Some(false)
-            } else if bytes.windows(7).any(|s| s == b"Lua 5.4") {
-                Some(true)
-            } else {
-                None
-            }
+    fn detect_version(&self) -> Result<Option<HeapVersion>> {
+        let mut found = None;
+        if let Some((bytes, _, _)) = &self.executable {
+            HeapVersion::scan(&mut found, bytes)?;
         }
-        let mut found = self.executable.as_ref().and_then(|(b, _, _)| version(b));
         let mut budget = 64 * 1024 * 1024;
         for s in self.loads.iter().filter(|s| s.flags & 2 == 0) {
             let len = s.size.min(budget).min(8 * 1024 * 1024) as usize;
             let mut bytes = vec![0; len];
             if self.file.read_exact_at(&mut bytes, s.offset).is_ok() {
-                match version(&bytes) {
-                    Some(false) => return Err(bad("Lua 5.5 heap analysis is not supported")),
-                    Some(true) => found = Some(true),
-                    None => {}
-                }
+                HeapVersion::scan(&mut found, &bytes)?;
             }
             budget -= len as u64;
             if budget == 0 {
                 break;
             }
         }
-        match found {
-            Some(true) => Ok(()),
-            Some(false) => Err(bad("Lua 5.5 heap analysis is not supported")),
-            None => Err(bad("cannot detect Lua version; provide --exe or --lua-version 5.4 for a verified target")),
-        }
+        Ok(found)
     }
 }
 
@@ -451,9 +438,7 @@ pub fn read(path: &Path, options: &Options) -> Result<snapshot::Snapshot> {
             "cannot resolve skynet H; supply a matching unstripped --exe",
         ));
     }
-    if !options.lua54 {
-        image.detect_version()?;
-    }
+    let abi = layout::HeapLayout::resolve(options.version, image.detect_version()?, h.is_some())?;
     if h.is_some() && options.state.is_some() {
         return Err(bad("--state is only for single-VM cores"));
     }
@@ -488,8 +473,8 @@ pub fn read(path: &Path, options: &Options) -> Result<snapshot::Snapshot> {
     let mut s = snapshot::Snapshot {
         schema_version: 1,
         tool_version: env!("CARGO_PKG_VERSION").into(),
-        lua_version: "5.4".into(),
-        lua_abi: if h.is_some() { "skynet-lua54" } else { "lua54" }.into(),
+        lua_version: abi.version.to_string(),
+        lua_abi: abi.abi.into(),
         capture_method: Some(
             "Linux ELF coredump (offline); dump time and process pause duration unavailable".into(),
         ),
@@ -509,19 +494,16 @@ pub fn read(path: &Path, options: &Options) -> Result<snapshot::Snapshot> {
         diagnostics,
         heaps: Vec::new(),
     };
-    let heaps = capture::discover_ranges(&r, &ranges, h, &options.services, options.state, &mut s)?;
-    capture::collect(
+    let heaps = capture::discover_ranges(
         &r,
-        heaps,
+        &ranges,
+        h,
+        &options.services,
+        options.state,
+        abi,
         &mut s,
-        1_000_000,
-        2_000_000,
-        if h.is_some() {
-            layout::HeapLayout::skynet54()
-        } else {
-            layout::HeapLayout::lua54()
-        },
-    );
+    )?;
+    capture::collect(&r, heaps, &mut s, 1_000_000, 2_000_000, abi);
     s.read_bytes = r.bytes.load(Ordering::Relaxed);
     Ok(s)
 }

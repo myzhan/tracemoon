@@ -1,6 +1,6 @@
 # Heap ownership
 
-Live capture requires Linux and a verified Lua 5.4 ABI. A short budget still pauses every target thread. Cleanup may exceed the budget. For authorized capture use a fresh path.
+Live capture requires Linux and a verified Lua 5.4, 5.5.0 or 5.5.1 ABI. Check `doctor` for `heap_version_note`. When automatic detection lacks the patch level, use the verified target version with `--lua-version 5.5.0` or `--lua-version 5.5.1` on capture or core queries. Compare only snapshots with matching `lua_abi`. A short budget still pauses every target thread. Cleanup may exceed the budget. For authorized capture use a fresh path.
 
 ```sh
 tracemoon mem capture --format json -p "$PID" --max-pause-ms 500 -o "$SNAP"

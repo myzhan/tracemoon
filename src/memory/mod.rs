@@ -22,10 +22,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clap::{Arg, ArgMatches, Command};
 
 use crate::error::{Result, TracemoonError};
-use crate::lua::LuaVersion;
 use crate::process::{
-    create_reader, detect_lua_version, freeze::FrozenProcess, SkynetDiscovery, SpawnedChild,
+    create_reader, discovery::mapped_files, freeze::FrozenProcess, SkynetDiscovery, SpawnedChild,
 };
+use layout::HeapVersion;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MemoryCommand {
@@ -53,7 +53,7 @@ pub struct CaptureOptions {
     pub command: Option<Vec<String>>,
     pub output: PathBuf,
     pub services: Vec<String>,
-    pub version: Option<LuaVersion>,
+    pub version: Option<HeapVersion>,
     pub state: Option<usize>,
     pub max_pause_ms: u64,
     pub max_objects: usize,
@@ -72,7 +72,7 @@ fn option(name: &'static str, default: &'static str, help: &'static str) -> Arg<
 
 pub fn cli() -> Command<'static> {
     let capture = Command::new("capture")
-        .about("Pause a Linux Lua 5.4 process and save a heap graph")
+        .about("Pause a Linux Lua 5.4/5.5 process and save a heap graph")
         .arg(
             Arg::new("pid")
                 .short('p')
@@ -104,8 +104,8 @@ pub fn cli() -> Command<'static> {
             Arg::new("lua-version")
                 .long("lua-version")
                 .takes_value(true)
-                .possible_values(["5.4"])
-                .help("Force the standard Lua 5.4 heap ABI; otherwise detect"),
+                .possible_values(["5.4", "5.5", "5.5.0", "5.5.1"])
+                .help("Verified Lua heap version (default auto-detect)"),
         )
         .arg(
             Arg::new("state")
@@ -152,7 +152,7 @@ pub fn cli() -> Command<'static> {
             Arg::new("lua-version")
                 .long("lua-version")
                 .takes_value(true)
-                .possible_values(["5.4"])
+                .possible_values(["5.4", "5.5", "5.5.0", "5.5.1"])
                 .help("Verified core Lua version when automatic detection is unavailable"),
         )
         .arg(
@@ -199,7 +199,7 @@ pub fn cli() -> Command<'static> {
                 Arg::new("lua-version")
                     .long("lua-version")
                     .takes_value(true)
-                    .possible_values(["5.4"]),
+                    .possible_values(["5.4", "5.5", "5.5.0", "5.5.1"]),
             )
             .arg(Arg::new("state").long("state").takes_value(true))
             .arg(
@@ -287,6 +287,7 @@ pub fn parse(args: &ArgMatches) -> clap::Result<MemoryCommand> {
     let (command, args) = args
         .subcommand()
         .ok_or_else(|| invalid("Expected a mem subcommand"))?;
+    let version = args.value_of("lua-version").and_then(HeapVersion::parse);
     if command == "capture" {
         let pid = args
             .value_of("pid")
@@ -297,16 +298,6 @@ pub fn parse(args: &ArgMatches) -> clap::Result<MemoryCommand> {
             .transpose()?;
         if pid.is_some_and(|pid| pid <= 0) {
             return Err(invalid("PID must be positive"));
-        }
-        let version = args
-            .value_of("lua-version")
-            .map(|v| {
-                v.parse::<LuaVersion>()
-                    .map_err(|_| invalid("Invalid Lua version"))
-            })
-            .transpose()?;
-        if version == Some(LuaVersion::Lua55) {
-            return Err(invalid("Heap capture currently supports Lua 5.4 only"));
         }
         return Ok(MemoryCommand::Capture(CaptureOptions {
             pid,
@@ -357,7 +348,7 @@ pub fn parse(args: &ArgMatches) -> clap::Result<MemoryCommand> {
     Ok(MemoryCommand::Report {
         core: core::Options {
             exe: args.value_of("exe").map(PathBuf::from),
-            lua54: args.is_present("lua-version"),
+            version,
             state: args
                 .value_of("state")
                 .map(address)
@@ -400,7 +391,7 @@ fn load(input: &Path, options: &core::Options) -> Result<snapshot::Snapshot> {
     let mut snapshot = if core::is_core(input)? {
         core::read(input, options)?
     } else {
-        if options.exe.is_some() || options.lua54 || options.state.is_some() {
+        if options.exe.is_some() || options.version.is_some() || options.state.is_some() {
             return Err(TracemoonError::Config(
                 "--exe, --lua-version and --state apply only to ELF cores".into(),
             ));
@@ -523,6 +514,18 @@ pub(crate) fn write_report(
     Ok(())
 }
 
+pub(crate) fn live_layout(
+    pid: i32,
+    explicit: Option<HeapVersion>,
+    skynet: bool,
+) -> Result<layout::HeapLayout> {
+    let mut detected = None;
+    for (_, bytes) in mapped_files(pid) {
+        HeapVersion::scan(&mut detected, &bytes)?;
+    }
+    layout::HeapLayout::resolve(explicit, detected, skynet)
+}
+
 fn capture_process(options: CaptureOptions, q: &Options) -> Result<Value> {
     if !cfg!(all(target_os = "linux", target_pointer_width = "64")) {
         return Err(TracemoonError::Config(
@@ -566,14 +569,8 @@ fn capture_process(options: CaptureOptions, q: &Options) -> Result<Value> {
     if options.pid.is_some() && q.json {
         crate::diagnostics::check_access(pid)?;
     }
-    let version = options.version.or_else(|| detect_lua_version(pid));
-    if version != Some(LuaVersion::Lua54) {
-        return Err(TracemoonError::Config(
-            "Heap capture requires Lua 5.4; use --lua-version 5.4 only for a verified 5.4 target"
-                .into(),
-        ));
-    }
     let h = SkynetDiscovery::resolve_h(pid);
+    let abi = live_layout(pid, options.version, h.is_some())?;
     if h.is_some() && options.state.is_some() {
         return Err(TracemoonError::Config(
             "--state is only for single-VM targets".into(),
@@ -593,8 +590,8 @@ fn capture_process(options: CaptureOptions, q: &Options) -> Result<Value> {
     let mut snapshot = snapshot::Snapshot {
         schema_version: 1,
         tool_version: env!("CARGO_PKG_VERSION").into(),
-        lua_version: "5.4".into(),
-        lua_abi: if h.is_some() { "skynet-lua54" } else { "lua54" }.into(),
+        lua_version: abi.version.to_string(),
+        lua_abi: abi.abi.into(),
         capture_method: Some("external all-thread freeze".into()),
         pid,
         captured_unix_secs: SystemTime::now()
@@ -626,6 +623,7 @@ fn capture_process(options: CaptureOptions, q: &Options) -> Result<Value> {
         h,
         &options.services,
         options.state,
+        abi,
         &mut snapshot,
     ) {
         Ok(heaps) => capture::collect(
@@ -634,11 +632,7 @@ fn capture_process(options: CaptureOptions, q: &Options) -> Result<Value> {
             &mut snapshot,
             options.max_objects,
             options.max_edges,
-            if h.is_some() {
-                layout::HeapLayout::skynet54()
-            } else {
-                layout::HeapLayout::lua54()
-            },
+            abi,
         ),
         Err(e) => {
             snapshot.incomplete = true;

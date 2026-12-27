@@ -14,7 +14,7 @@ SVG / collapsed stacks (`record`), a one-shot snapshot (`dump`), or a live top v
 has first-class support for **skynet**, which hosts many Lua VMs in one process.
 
 A second subsystem captures **Lua heap ownership** (`mem capture` / `mem report` /
-`mem inspect`): freeze every thread of a 64-bit Linux Lua 5.4 process, copy the object graph,
+`mem inspect`): freeze every thread of a 64-bit Linux Lua 5.4/5.5 process, copy the object graph,
 resume, then analyse the versioned snapshot offline (including from Linux ELF cores, on
 macOS too). It shares the reader and VM-discovery layer with the sampler and nothing else.
 
@@ -38,7 +38,7 @@ cargo test                     # unit tests (no target process needed)
 
 Test upstreams are git submodules at `tests/vendor/lua` (v5.4.7) and
 `tests/vendor/skynet` (v1.8.0, patched Lua 5.4.7). Initialize with
-`git submodule update --init tests/vendor/lua tests/vendor/skynet`, then run
+`git submodule update --init tests/vendor/lua tests/vendor/skynet`, fetch the additional 5.5 pins as described in `tests/README.md`, then run
 `bash tests/build-vendor.sh`. Builds go under `target/test-vendor`, not into vendor trees.
 Linux acceptance is `cargo test --release --test integration -- --ignored --test-threads=1`;
 these real-process tests are explicitly selected by CI, not by the fast unit suite.
@@ -120,7 +120,7 @@ Module map:
   - `mod.rs` — `mem` CLI → `MemoryCommand`; `capture_process()` orchestrates
     preflight → freeze → copy → resume → analyse → write.
   - `layout.rs` — `HeapLayout`: allocation sizes, the four ownership lists, roots. Separate
-    from the CPU layout by design; `skynet54()` is the only ABI fork.
+    from the CPU layout by design; `HeapLayout::resolve` combines the target release and Skynet detection.
   - `capture.rs` — `BudgetReader` + VM enumeration (`discover_ranges`, shared with cores) +
     object/reference decoding into `Snapshot`.
   - `snapshot.rs` — versioned JSON graph (serde), atomic write, validated read.
@@ -152,7 +152,7 @@ relevant area.**
   `LuaLayout::for_skynet` handles `TString.id` (length@24, inline data@32), and memory's
   `HeapLayout::skynet54` also handles `global_State.gcstate`@97 instead of @101.
   Select by skynet detection, not Lua version text alone. Both vendor header sets are
-  cross-checked by `tests/c/lua54_heap_layout.c`; never overwrite the embedded Lua with stock.
+  cross-checked by `tests/c/lua54_heap_layout.c` and `tests/c/lua55_heap_layout.c`. Never overwrite the embedded Lua with stock.
 - Skynet code-cache Proto/string objects marked `G_SHARED` (age bits = 7) may be outside
   per-service GC chains. Heap capture follows only those supported shared types, includes
   their references, and excludes their bytes from service-private totals. Process-wide
@@ -382,8 +382,10 @@ portable ELF wrappers over allocator exports do not replace that gate.
 - Incomplete captures are still written and then exit nonzero; failures *before* the freeze
   (bad flags, unknown version, unseizable target) produce no snapshot at all. Do not "fix" a
   budget hit by resuming mid-capture and mixing fresh reads into the same graph.
-- Heap decoding uses `HeapLayout`, not `LuaLayout`, and only 5.4 is implemented. 5.5 is
-  rejected rather than guessed.
+- Heap decoding uses `HeapLayout` for stock and Skynet Lua 5.4/5.5. Keep patch detection
+  for 5.5.0 vs 5.5.1. On Linux, Udata.uv moved from 40 to 48. Use target alignment for
+  ELF cores even on macOS arm64. Missing patch information must never silently select
+  an offset for userdata with user values. Exclude external string data and fixed code.
 - skynet `G_SHARED` objects are followed for supported types, marked `shared`, excluded from
   per-service private totals, and deduplicated by address across the selected heaps.
 - ELF core input never zero-fills a missing `p_filesz` range and never opens paths recorded in
@@ -409,8 +411,8 @@ portable ELF wrappers over allocator exports do not replace that gate.
    in-memory byte window, so a test builds a `lua_State`/`CallInfo`/`Proto` image and walks it.
    Add tests there (`stack.rs`) rather than spinning up Lua for behaviour that is pure
    memory layout. Heap decoding follows the same pattern in `memory/tests.rs`; after
-   `bash tests/build-vendor.sh`, setting `TRACEMOON_HEAP_FIXTURE` and
-   `TRACEMOON_SKYNET_HEAP_FIXTURE` also runs those tests against real allocator exports.
+   `bash tests/build-vendor.sh`, set all five fixture variables from `tests/README.md`
+   to run the tests against real allocator exports.
 2. `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` — both are enforced by
    CI (`.github/workflows/ci.yml`). Note the crate is a binary, so an unused `pub` item is a
    `dead_code` warning: delete dead helpers instead of leaving them, and use the targeted

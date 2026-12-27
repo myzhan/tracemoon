@@ -64,7 +64,7 @@ pub fn run(q: &Options) -> Result<Value> {
     let mut data = json!({"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
         "live_heap_supported":cfg!(all(target_os="linux",target_pointer_width="64")),
         "native_stack_supported":cfg!(any(target_os="macos",all(target_os="linux",target_arch="x86_64"))),
-        "offline_heap_supported":true,"heap_lua_versions":["5.4"],"cpu_lua_versions":["5.4","5.5"],
+        "offline_heap_supported":true,"heap_lua_versions":["5.4","5.5"],"cpu_lua_versions":["5.4","5.5"],
         "freeze_permission":null});
     #[cfg(target_os = "linux")]
     {
@@ -85,9 +85,7 @@ pub fn run(q: &Options) -> Result<Value> {
         check_access(pid)?;
     }
     let h = SkynetDiscovery::resolve_h(pid);
-    let detected = detect_lua_version(pid);
     data["pid"] = json!(pid);
-    data["lua_version"] = json!(detected.map(|v| v.as_str()));
     data["skynet_symbol_found"] = json!(h.is_some());
     let reader = create_reader(pid);
     if q.command == "doctor" {
@@ -102,8 +100,23 @@ pub fn run(q: &Options) -> Result<Value> {
             Err(_) => Some(false),
         };
         data["memory_read_probe"] = json!(readable);
-        data["heap_version_supported"] =
-            json!(detected.map(|v| v == crate::lua::LuaVersion::Lua54));
+        match crate::memory::live_layout(pid, None, h.is_some()) {
+            Ok(layout) => {
+                data["lua_version"] = json!(layout.version.as_str());
+                data["heap_version_supported"] = json!(layout.user_values.map(|_| true));
+                data["heap_abi"] = json!(layout.user_values.map(|_| layout.abi));
+                if layout.user_values.is_none() {
+                    data["heap_version_note"] =
+                        json!("Verify userdata alignment with --lua-version 5.5.0 or 5.5.1");
+                }
+            }
+            Err(error) => {
+                let detected = detect_lua_version(pid);
+                data["lua_version"] = json!(detected.map(|v| v.as_str()));
+                data["heap_version_supported"] = json!(detected.map(|_| false));
+                data["heap_version_note"] = json!(error.to_string());
+            }
+        }
         return Ok(data);
     }
     let reader = reader?;
@@ -112,7 +125,7 @@ pub fn run(q: &Options) -> Result<Value> {
         .value("lua-version")
         .map(str::parse)
         .transpose()?
-        .or(detected)
+        .or_else(|| detect_lua_version(pid))
         .ok_or_else(|| Error::Config("Verify Lua ABI and supply --lua-version".into()))?;
     data["lua_version"] = json!(version.as_str());
     let layout = LuaLayout::for_skynet(version);

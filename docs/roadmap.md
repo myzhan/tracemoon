@@ -29,7 +29,7 @@ The latest changes implement three improvements:
 | T1-3 Metadata | `record` writes `<output>.meta.json` with target context and sampling statistics | No checkpoint or timeline implied |
 | T1-4 Error-path output | Attach/spawn recording attempts output even when sampling returns an error; the original sampling error takes precedence | Periodic checkpoints deferred |
 | T2-1 Service filtering | Repeatable `--service` in record/dump/top, matching exact labels or `:xxxxxxxx` handles before stack walking | Split files deferred |
-| T3-1 Heap snapshot | Linux Lua 5.4 capture, portable offline report/inspect, large-object candidates and holding paths | Real-workload validation, Lua 5.5, richer GC semantics |
+| T3-1 Heap snapshot | Linux Lua 5.4/5.5 capture, portable offline report/inspect, large-object candidates and holding paths | Real-workload validation, richer GC semantics |
 
 Metadata includes a schema version, tool version, PID, spawn argv (null for attach),
 service selectors, Lua layout and confirmation status, requested sample rate, start time
@@ -42,7 +42,7 @@ A synthetic service root alone must not count as a successful sample.
 
 **Validation status:** formatting, unit tests (including a real Lua 5.4.7 allocator dump),
 host Clippy, and Linux x86_64 cross-target Clippy pass locally. The heap ABI is independently
-checked against the pinned Lua and skynet C headers. Both real allocator-dump decoder tests
+checked against the pinned Lua and skynet C headers. All five real allocator-dump decoder tests
 pass locally, including skynet's patched string/GC offsets. Upstreams are test submodules;
 CI explicitly runs `tests/integration.rs` and that job passes on Linux for real Lua and
 skynet CPU/heap capture, service filters and offline reports. Local macOS validation is not
@@ -62,7 +62,7 @@ fixed day-count or line-count estimate for the heap analyzer.
 
 ## Main feature in progress: single heap snapshot (T3-1)
 
-**Status: initial Lua 5.4 implementation; Linux runtime and skynet acceptance pass in CI,
+**Status: Lua 5.4 and 5.5 supported with Linux runtime and skynet acceptance in CI,
 validation on real workloads remains.**
 
 Available commands are `mem capture`, `mem report`, and `mem inspect`. Capture supports
@@ -75,7 +75,7 @@ and expandable rows; it uses the same bounded graph analysis and preserves captu
 without an import step; `mem inspect` accepts them too. Little-endian x86_64/aarch64 cores
 are read offline on Linux/macOS, with AT_PHDR/NT_FILE relocation, explicit executable
 read-only recovery, and incomplete diagnostics for missing writable mappings/objects.
-Skynet requires a matching unstripped ELF binary with `H`. Lua 5.5, compressed/Mach-O cores,
+Skynet requires a matching unstripped ELF binary with `H`. Compressed/Mach-O cores
 and shared-library file recovery remain unsupported. Extraction uses fixed 60-second,
 1 GiB-read, 1-million-object and 2-million-edge budgets. Portable ELF/allocator tests,
 Linux cross-Clippy, and the real GDB Lua/skynet core cases pass in the Linux CI job; they
@@ -128,7 +128,7 @@ The first report should show:
    Linux tests cover all-thread stops, success/error cleanup, expired budgets and existing
    job-control stops. Runtime execution, clone/exit races and tracer-death behavior still
    need acceptance.
-2. Lua 5.4 object enumeration and size validation implemented; C ABI checks and allocator
+2. Lua 5.4/5.5 object enumeration and size validation implemented; C ABI checks and allocator
    fixtures cover real tables, strings, closures, userdata, coroutines and finalizable tables.
 3. Root/reference decoding, bounded ownership paths, reports and offline inspection are
    implemented. Validate clarity and scaling on representative workloads.
@@ -136,7 +136,7 @@ The first report should show:
    without ephemeron convergence; finalizer semantics remain conservative. Missing references
    and capture failures mark the result incomplete. No garbage or leak verdict is emitted.
 5. Real skynet acceptance: report clarity, heap coverage, pause cost, and analyzer memory use.
-6. Lua 5.5 layout verification and the same fixture coverage before enabling support.
+6. Lua 5.5.0 and 5.5.1 use distinct userdata offsets on Linux. Verify every additional release against headers and allocator exports before enabling it.
 
 Reuse process readers, symbols, and VM discovery, but keep heap capture/analysis separate
 from the CPU `Aggregator`. Per-service CPU buckets are not a prerequisite for memory reports.

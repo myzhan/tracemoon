@@ -111,26 +111,27 @@ pub(crate) fn scan_range<T>(
     Ok(None)
 }
 
+/// Visit each mapped executable or library once, before any live heap capture freezes the target.
+pub fn mapped_files(pid: Pid) -> impl Iterator<Item = (std::path::PathBuf, Vec<u8>)> {
+    let mut seen = HashSet::new();
+    proc_maps::get_process_maps(pid as proc_maps::Pid)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|map| map.is_exec())
+        .filter_map(move |map| {
+            let path = map.filename()?.to_path_buf();
+            if !seen.insert(path.clone()) {
+                return None;
+            }
+            let data = std::fs::read(&path).ok()?;
+            Some((path, data))
+        })
+}
+
 /// Detect the target's Lua version by scanning its mapped executable files on
 /// disk for the `Lua 5.N` release string embedded in rodata.
 pub fn detect_lua_version(pid: Pid) -> Option<LuaVersion> {
-    let maps = proc_maps::get_process_maps(pid as proc_maps::Pid).ok()?;
-
-    let mut seen = HashSet::new();
-    for map in &maps {
-        let path = match map.filename() {
-            Some(p) => p.to_path_buf(),
-            None => continue,
-        };
-        if !seen.insert(path.clone()) {
-            continue;
-        }
-
-        let data = match std::fs::read(&path) {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-
+    for (path, data) in mapped_files(pid) {
         // Later versions are more specific; check 5.5 before 5.4.
         if find_bytes(&data, b"Lua 5.5").is_some() {
             debug!("Detected Lua 5.5 from {}", path.display());

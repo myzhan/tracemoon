@@ -121,7 +121,11 @@ tracemoon mem diff before.tmoon after.tmoon --format json
 tracemoon mem report core.dump --exe ./skynet --format json
 ```
 
-Use verified Lua 5.4 inputs. Each query can select a service. Key search
+Use verified Lua 5.4, 5.5.0 or 5.5.1 inputs. For live targets, check `doctor --pid PID`
+for `heap_abi` and `heap_version_note`. If automatic detection lacks a 5.5 patch level,
+supply the verified `--lua-version 5.5.0` or `--lua-version 5.5.1` for capture or core
+analysis. Never infer the patch from the host. Compare snapshots only when `lua_abi`
+matches. Each query can select a service. Key search
 returns the containing table in `address` and the referenced value in
 `value_object` when captured. Search covers captured labels and bounded
 previews. `--text` also searches summaries. Missing scalar values and
