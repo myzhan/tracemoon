@@ -39,7 +39,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build pinned Lua and skynet test vendors and ABI fixtures
-        run: bash tests/build-vendor.sh
+        run: |
+          git -C tests/vendor/lua fetch --depth=1 origin a5522f06d2679b8f18534fd6a9968f7eb539dc31
+          bash tests/build-vendor.sh
 
       - name: cargo fmt
         run: cargo fmt --all --check
@@ -74,7 +76,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build pinned test vendors
-        run: bash tests/build-vendor.sh
+        run: |
+          git -C tests/vendor/lua fetch --depth=1 origin a5522f06d2679b8f18534fd6a9968f7eb539dc31
+          bash tests/build-vendor.sh
 
       # These tests invoke tracemoon's actual CLI and let it spawn its own targets,
       # preserving parent/child ptrace permission under Yama without sudo.

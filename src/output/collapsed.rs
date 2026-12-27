@@ -23,7 +23,17 @@ impl<'a> CollapsedOutput<'a> {
         stacks.sort_by(|a, b| b.1.cmp(a.1));
 
         for (stack, count) in stacks {
-            writeln!(writer, "{} {}", stack, count)?;
+            for (i, frame) in stack.iter().enumerate() {
+                if i != 0 {
+                    writer.write_all(b";")?;
+                }
+                if frame.contains(';') {
+                    writer.write_all(frame.replace(';', r"\x3b").as_bytes())?;
+                } else {
+                    writer.write_all(frame.as_bytes())?;
+                }
+            }
+            writeln!(writer, " {count}")?;
         }
 
         Ok(())
@@ -93,11 +103,9 @@ impl<'a> CollapsedOutput<'a> {
                 let pct = (*count as f64 / total) * 100.0;
                 writeln!(writer, "    [{:.1}%] ({} samples)", pct, count)?;
 
-                // Split by semicolon and display with indentation (bottom-up)
-                let frames: Vec<&str> = stack.split(';').collect();
-                for (i, frame) in frames.iter().enumerate() {
+                for (i, frame) in stack.iter().enumerate() {
                     let indent = "      ";
-                    let prefix = if i == frames.len() - 1 {
+                    let prefix = if i == stack.len() - 1 {
                         "└─"
                     } else {
                         "├─"
@@ -175,6 +183,31 @@ mod tests {
         // Check that output contains expected content
         assert!(result.contains("[C]:main;main.lua:10:func_a 10"));
         assert!(result.contains("[C]:main;main.lua:20:func_b 5"));
+    }
+
+    #[test]
+    fn chunk_text_cannot_add_frames_or_records() {
+        let mut agg = Aggregator::new();
+        for source in ["local a=1;\nreturn a", r"local a=1\x3b\nreturn a"] {
+            agg.add_tick(vec![vec![
+                StackFrame::lua_function(source.into(), "main".into(), 2),
+                StackFrame::root("[service:x;y\r\u{1b}]".into()),
+            ]]);
+        }
+        let stats = crate::output::top::function_stats(agg.get_stacks());
+        assert_eq!(stats.len(), 3);
+        assert!(stats
+            .iter()
+            .any(|s| s.function == r"local a=1;\nreturn a:2:main" && s.own == 1));
+        let output = CollapsedOutput::new(&agg);
+        let result = output.to_collapsed_string();
+        assert_eq!(result.lines().count(), 2);
+        assert!(result.lines().all(|s| s.matches(';').count() == 1));
+        assert!(result.contains(r"local a=1\x3b\nreturn a:2:main 1"));
+        assert!(!result.contains(['\r', '\u{1b}']));
+        output
+            .write_flamegraph_svg(&mut Vec::new(), "test")
+            .unwrap();
     }
 
     #[test]

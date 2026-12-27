@@ -34,7 +34,7 @@ main.rs                 CLI dispatch: (pid, command) -> attach | spawn | error
  └─ config.rs           clap parsing -> Config { mode, pid, command, rate, duration, services }
  ├─ sampler.rs          Sampler: Target, reader, layout, Mode, resolver, aggregator
  │   ├─ Target          Attach(Pid) | Spawn(SpawnedChild)
- │   ├─ Mode            Single { addr: Cell } | Skynet { h_addr }
+ │   ├─ Mode            Single(SingleVm) | Skynet { h_addr }
  │   ├─ run()           tick loop @ rate Hz; resumes a spawned child; stops on
  │   │                  duration / Ctrl+C / target exit
  │   └─ sample()        walk Lua stack(s) (+ native merge in single mode) -> aggregate
@@ -107,8 +107,8 @@ VM enumeration still reads a `lua_State` through `LuaLayout`, then decodes the h
 ## Verified structure layouts
 
 All offsets are hardcoded for **64-bit** targets and cross-checked in tests
-(`lua54_matches_reference_structs` uses `offset_of!` against `types.rs`; the 5.5 table is
-asserted against documented constants).
+(`lua54_matches_reference_structs` uses `offset_of!` against `types.rs`, and
+`tests/c/lua55_cpu_layout.c` checks stock Lua 5.5.0 headers).
 
 ### `lua_State` — 200 bytes (5.4) / 208 bytes (5.5)
 
@@ -199,7 +199,7 @@ Offset  Field         LClosure        CClosure
 24      p / f         8 (Proto*)      8 (lua_CFunction)   <- what we read
 ```
 
-### `TString` — 24 bytes (5.4) / 32 bytes (5.5)
+### `TString` — stock Lua field offsets
 
 ```
 Offset  Field        5.4     5.5
@@ -209,9 +209,8 @@ Offset  Field        5.4     5.5
 10      extra        1       1
 11      shrlen       1       1      length of a short string
 12      hash         4       4
-16      u.lnglen     8       -
-24      contents     -       8      pointer to the bytes (5.5 only)
-16/24   string data  inline  behind `contents`
+16      u.lnglen     8       8
+24      contents     inline  inline for short strings, pointer for long strings
 ```
 
 String length is authoritative: bytes are **not** NUL-terminated. 5.4 puts long-string
@@ -305,7 +304,7 @@ remainder are torn reads.
 - **Single-VM only.** A ptrace register snapshot maps to a thread, not to a service, so
   skynet mode deliberately skips the native merge and gives each service a synthetic
   `[service:name]` root frame instead.
-- **Merge order** (`Sampler::sample_single`): the aggregator wants the whole stack
+- **Merge order** (`Sampler::merge_native`): the aggregator wants the whole stack
   deepest-first. Both the Lua walker and the unwind cursor yield innermost-first, so the
   native chain is appended *after* the Lua frames with no reversing. Prepending a reversed
   native chain puts the process entry point at the leaf.
@@ -348,12 +347,16 @@ FIFO cache (hits do not reorder — resolved addresses stay hot for the whole ru
   (`tt == LUA_TTHREAD`, sane `status`, non-null `ci`/`stack`), then keep the first candidate
   whose stack *actually walks to a non-empty result*. The loose scan alone yields many false
   positives — especially early in a spawned process's life — so the walk is the filter.
-  Discovery is lazy: it runs on the first sample tick, not at construction, because in spawn
-  mode the VM does not exist yet when the child is frozen at `execve`.
+  Discovery starts on the first tick and filters tags and status locally in 64 KiB chunks.
+  The first successful walk supplies that tick's sample. Three consecutive structural
+  failures evict a cached state. After a failed recovery scan, retry every 500 ms.
+  Empty walks alone leave the cached state intact.
 - **skynet:** `H` (`handle_storage`) -> slot array -> `skynet_context.instance` ->
   `snlua.activeL`. Re-enumerated every tick, because services come and go. C services
   (no `activeL`) are skipped. Each VM also carries its `skynet_context` handle and registered
-  name, which is exactly what `--service` matches.
+  name, which is exactly what `--service` matches. The slot and name arrays are read in
+  batches, with a fresh handle-to-name index each tick. Failed entries generate coverage
+  diagnostics in live and core heap reports. CPU sampling skips the affected entries.
 - **skynet ABI:** the same `5.4` release string hides a different struct layout, so
   `LuaLayout::for_skynet` (TString.id: length@24, inline bytes@32) is chosen by resolving
   `H`, never by the version string. Heap capture makes the same choice with
@@ -400,7 +403,9 @@ Sampling statistics:
 
 Output format follows the extension: `.svg` -> interactive flamegraph (inferno,
 bottom-up / icicle), anything else -> collapsed text (`stack;stack;stack count`), which
-`flamegraph.pl` accepts.
+`flamegraph.pl` accepts. Aggregation and `top` keep frame boundaries explicitly.
+Labels escape backslashes and control characters. Folded text and SVG additionally
+encode semicolons inside labels as `\x3b`.
 
 **Service filtering.** `--service <label-or-handle>` is repeatable and ORed. It matches the
 *exact* discovered label (a leading dot included) or a lowercase eight-digit handle such as

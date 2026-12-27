@@ -58,6 +58,17 @@ make -C "$skynet_build" -j"$jobs" "$platform" CC=cc \
 
 cc -std=c11 -I"$lua_build" "$project_root/tests/c/lua54_heap_layout.c" -o "$build_root/heap-layout"
 "$build_root/heap-layout"
+
+# Use a second revision of the same repository without changing the 5.4 checkout.
+lua55=a5522f06d2679b8f18534fd6a9968f7eb539dc31
+if git -C tests/vendor/lua cat-file -e "$lua55^{commit}" 2>/dev/null; then
+  mkdir -p "$build_root/lua55-$lua55"
+  git -C tests/vendor/lua archive "$lua55" '*.h' | tar -xf - -C "$build_root/lua55-$lua55"
+  cc -std=c11 -fsyntax-only -I"$build_root/lua55-$lua55" tests/c/lua55_cpu_layout.c
+else
+  echo "Missing Lua 5.5.0 headers. Run git -C tests/vendor/lua fetch origin $lua55" >&2
+  if test "${CI:-}" = true; then exit 1; fi
+fi
 cc -I"$lua_build" "$project_root/tests/c/heap_fixture.c" "$lua_build/liblua.a" -lm -o "$build_root/heap-fixture"
 
 # Check the embedded Lua ABI independently as well; skynet can carry local patches.

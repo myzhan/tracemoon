@@ -6,7 +6,7 @@
 //! offsets described by a [`LuaLayout`] chosen for the detected [`LuaVersion`].
 //!
 //! Offsets were verified by compiling `offsetof`/`sizeof` against each version's
-//! headers on x86_64 (Lua 5.4.7 and the Lua 5.5.0 bundled with skynet).
+//! headers (stock Lua 5.4.7 and 5.5.0). Skynet uses a separate string ABI.
 
 use std::fmt;
 use std::str::FromStr;
@@ -125,15 +125,13 @@ pub struct LuaLayout {
 }
 
 impl LuaLayout {
-    /// Skynet's Lua 5.4 fork inserts a string ID before the length/link union.
+    /// Skynet's Lua forks insert a string ID before the length/link union.
     /// Release strings still say 5.4, so version detection alone cannot select this ABI.
     pub fn for_skynet(version: LuaVersion) -> Self {
         let mut layout = Self::for_version(version);
-        if version == LuaVersion::Lua54 {
-            layout.ts_lnglen = 24;
-            layout.ts_short_data = 32;
-            layout.ts_long_data = 32;
-        }
+        layout.ts_lnglen = 24;
+        layout.ts_short_data = 32;
+        layout.ts_long_data = 32;
         layout
     }
 
@@ -219,9 +217,9 @@ impl LuaLayout {
             uv_size: 16,
             ts_tt: 8,
             ts_shrlen: 11,
-            ts_lnglen: 24,
-            ts_short_data: 32, // inline at `contents` field
-            ts_long_data: 32,  // `contents` pointer
+            ts_lnglen: 16,
+            ts_short_data: 24, // inline at `contents` field
+            ts_long_data: 24,  // `contents` pointer
             ts_long_is_pointer: true,
         }
     }
@@ -421,8 +419,28 @@ mod tests {
         assert_eq!((l.ci_callstatus, l.callstatus_is_u32), (60, true));
         assert_eq!(l.cist_c_mask, 0x8000);
         assert!(l.stk_is_pointer);
-        assert_eq!((l.ts_lnglen, l.ts_short_data, l.ts_long_data), (24, 32, 32));
+        assert_eq!((l.ts_lnglen, l.ts_short_data, l.ts_long_data), (16, 24, 24));
         assert!(l.ts_long_is_pointer);
+    }
+
+    #[test]
+    fn lua55_reads_inline_and_indirect_sources_for_both_abis() {
+        for (layout, data) in [
+            (LuaLayout::for_version(LuaVersion::Lua55), 24),
+            (LuaLayout::for_skynet(LuaVersion::Lua55), 32),
+        ] {
+            let mut r = WindowReader::new(0x1000, 256);
+            r.write_u8(0x1008, 4);
+            r.write_u8(0x100b, 9);
+            r.write(0x1000 + data, b"@test.lua");
+            assert_eq!(layout.read_lua_string(&r, 0x1000).unwrap(), "test.lua");
+            let long = "@scripts/handlers/long/directory/order_controller.lua";
+            r.write_u8(0x1008, 20);
+            r.write_u64(0x1000 + data - 8, long.len() as u64);
+            r.write_u64(0x1000 + data, 0x1080);
+            r.write(0x1080, long.as_bytes());
+            assert_eq!(layout.read_lua_string(&r, 0x1000).unwrap(), &long[1..]);
+        }
     }
 
     #[test]

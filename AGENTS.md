@@ -77,7 +77,7 @@ main.rs                 CLI dispatch: (pid, command) → attach | spawn | mem | 
  ├─ config.rs           clap parsing → Config { mode, pid, command, rate, duration, services }
  ├─ sampler.rs          Sampler: owns Target, reader, layout, Mode, resolver, aggregator
  │   ├─ Target          Attach(Pid) | Spawn(SpawnedChild)
- │   ├─ Mode            Single { addr: Cell } | Skynet { h_addr }
+ │   ├─ Mode            Single(SingleVm) | Skynet { h_addr }
  │   ├─ run()           sample loop @ rate Hz; resumes spawned child; honors duration/Ctrl+C
  │   └─ sample()        → walk Lua stack(s) (+ native merge in single mode) → aggregate
  │
@@ -134,7 +134,7 @@ Module map:
     `resolve_symbol_address` (name → runtime addr, used to find skynet's `H`).
   - `cache.rs` — bounded **FIFO** address→name cache (hits do not reorder; it is not LRU).
 - `src/output/`
-  - `aggregator.rs` — tick accounting + counts identical stacks (collapsed-string keyed).
+  - `aggregator.rs` — tick accounting + counts identical stacks keyed by vectors of frame labels.
   - `collapsed.rs` — writes collapsed text + inferno flamegraph SVG + stderr stats.
   - `dump.rs` — `dump` mode snapshot formatting.
   - `metadata.rs` — hand-written `<output>.meta.json` sidecar (version, target, layout
@@ -160,7 +160,9 @@ relevant area.**
 - Offsets are **hardcoded per version for x86_64 64-bit** targets, verified with
   `offsetof`/`sizeof` against real headers. The 5.4 layout is cross-checked at compile time
   against `types.rs` `#[repr(C)]` structs (`lua54_matches_reference_structs` test). The 5.5
-  layout is asserted against documented constants (`lua55_documented_offsets`).
+  layout is checked against stock headers in `tests/c/lua55_cpu_layout.c` and Rust constants
+  in `lua55_documented_offsets`. Stock 5.5 uses length@16 and contents@24. Keep Skynet's
+  separate length@24 and contents@32.
 - **Adding a new Lua version = add a `luaNN()` constructor + a `LuaVersion` variant + detect
   string + tests.** Don't scatter version `if`s through the walker; the whole point of
   `LuaLayout` is to keep version differences in one struct.
@@ -235,13 +237,15 @@ relevant area.**
   that success is what confirms the layout. `--lua-version` fixes it up front.
 
 ### Single-VM discovery is LAZY and validated (`sampler.rs`)
-- `Mode::Single { addr: Cell<usize> }` starts at 0. The `lua_State` is discovered on the
+- `Mode::Single(SingleVm)` starts with address 0. The `lua_State` is discovered on the
   **first sample tick**, not at construction — because in spawn mode the VM doesn't exist
   yet at the exec-stop. Until found, `sample()` returns an empty vec and retries next tick.
-- `discover_single_vm()` picks the **first candidate whose stack actually walks to a
+- `LuaStateDiscovery::find_first()` picks the **first candidate whose stack actually walks to a
   non-empty result**, not just the first `tt==thread` match. The loose scan yields many
   false positives (especially early in a process's life); locking onto one permanently was a
   real bug. Keep the "walk must succeed" filter.
+- Three consecutive invalid states, failed memory reads or CallInfo loops trigger
+  rediscovery. An idle empty stack keeps the cached address.
 
 ### skynet mode (`skynet.rs`)
 - Detected by resolving the `H` symbol (`resolve_symbol_address(pid, "H")`). If it resolves,
@@ -305,7 +309,7 @@ relevant area.**
 - **Single-VM only.** `NativeUnwinder` is built only for `Mode::Single` (the interpreter runs on
   the main thread, tid==pid). Skynet keeps native merge disabled — a ptrace snapshot maps to a
   worker thread, not a service.
-- **Merge ordering** (`sampler.rs::sample_single`): the aggregator wants the whole stack
+- **Merge ordering** (`sampler.rs::merge_native`): the aggregator wants the whole stack
   deepest-first (current frame at index 0). Both the Lua walker and the native cursor yield
   innermost-first, so we append the native chain *after* the Lua frames with no reversing. Do
   not reintroduce a `native.rev()` prepend — that inverts the flamegraph (process entry ends up

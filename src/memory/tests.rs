@@ -82,6 +82,102 @@ fn base_image() -> WindowReader {
 }
 
 #[test]
+fn skynet_discovery_keeps_readable_heaps_and_flags_missing_slots() {
+    // Include a native service and an empty slot. Neither is a failed Lua read.
+    struct Services {
+        image: WindowReader,
+        missing: Option<usize>,
+    }
+    impl ProcessMemoryReader for Services {
+        fn read_memory(&self, addr: usize, len: usize) -> Result<Vec<u8>> {
+            if self
+                .missing
+                .is_some_and(|a| (addr..addr + len).contains(&a))
+            {
+                return Err(TracemoonError::Other("unavailable test page".into()));
+            }
+            self.image.read_memory(addr, len)
+        }
+    }
+    for missing in [None, Some(0x5208), Some(0x6328), Some(0x8018), Some(0x5124)] {
+        let mut image = base_image();
+        image.write_u64(0x5000, 0x5100); // H
+        image.write_i32(0x5110, 4);
+        image.write_u64(0x5118, 0x5200);
+        image.write_u64(0x5200, 0x6000);
+        image.write_u64(0x5208, 0x6200);
+        image.write_u64(0x5210, 0x6400);
+        image.write_u64(0x6408, 0x6500);
+        image.write_u64(0x6500, 0x6600);
+        image.write(0x6600, b"logger\0");
+        for (ctx, handle, state, global) in
+            [(0x6000, 4, 0x3000, 0x1000), (0x6200, 5, 0x8000, 0x9000)]
+        {
+            image.write_u64(ctx, (ctx + 0x100) as u64);
+            image.write_i32(ctx + 96, handle);
+            image.write_u64(ctx + 0x128, state as u64);
+            image.write_u8(state + 8, 8);
+            image.write_u64(state + layout::GLOBAL, global as u64);
+            image.write_u64(state + 32, (state + 96) as u64);
+            for offset in [16, 40, 48] {
+                image.write_u64(state + offset, (state + 256) as u64);
+            }
+            image.write_u64(global + layout::MAIN_THREAD, state as u64);
+            image.write_u8(global + layout::REGISTRY + 8, 0x45);
+        }
+        let r = reader(Services { image, missing });
+        let mut s = snapshot();
+        let heaps = capture::discover_ranges(&r, &[], Some(0x5000), &[], None, &mut s).unwrap();
+        assert!(heaps.contains_key(&0x1000));
+        assert_eq!(
+            heaps.contains_key(&0x9000),
+            missing.is_none() || missing == Some(0x5124)
+        );
+        assert_eq!(s.incomplete, missing.is_some(), "{:?}", s.diagnostics);
+        if missing.is_some() {
+            assert_eq!(s.diagnostics.len(), 1);
+            assert!(s.diagnostics[0].contains("skynet"));
+            capture::collect(&r, heaps, &mut s, 100, 100, layout::HeapLayout::skynet54());
+            analyze::classify(&mut s);
+            assert!(analyze::report(&s, 1, None).contains("INCOMPLETE: skynet"));
+            assert!(html::report(&s, 1, false).contains("快照不完整"));
+        }
+    }
+}
+
+#[test]
+fn report_preserves_inputs_and_replaces_a_separate_report_privately() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("heap.tmoon");
+    snapshot().write(&input).unwrap();
+    let original = std::fs::read(&input).unwrap();
+    let hard = dir.path().join("hard.html");
+    let soft = dir.path().join("soft.txt");
+    std::fs::hard_link(&input, &hard).unwrap();
+    symlink(&input, &soft).unwrap();
+    for output in [&input, &hard, &soft] {
+        let result = run(MemoryCommand::Report {
+            input: input.clone(),
+            core: Default::default(),
+            output: Some(output.clone()),
+            top: 1,
+            object: None,
+            show_addresses: false,
+            format: ReportFormat::Html,
+        });
+        assert!(matches!(result, Err(TracemoonError::Config(_))));
+        assert_eq!(std::fs::read(output).unwrap(), original);
+    }
+    let dest = dir.path().join("report.txt");
+    std::fs::write(&dest, "old").unwrap();
+    assert!(write_report(&dest, &input, Some(&dest), "new").is_err());
+    write_report(&dest, &input, None, "new").unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+    assert_eq!(dest.metadata().unwrap().permissions().mode() & 0o077, 0);
+}
+
+#[test]
 fn core_input_discovers_a_vm_and_renders_reports_without_a_pid_or_conversion() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("arbitrary-extension.bin");
@@ -798,8 +894,8 @@ fn assert_allocator_fixture(fixture: String, heap_layout: layout::HeapLayout) {
         assert!(report.contains("函数通过捕获变量持有"));
     }
     let r = reader(Regions(regions));
-    let heaps = capture::discover(&r, 123, None, &[], Some(state)).unwrap();
     let mut s = snapshot();
+    let heaps = capture::discover(&r, 123, None, &[], Some(state), &mut s).unwrap();
     capture::collect(&r, heaps, &mut s, 100_000, 100_000, heap_layout);
     analyze::classify(&mut s);
     assert!(!s.incomplete, "{:?}", s.diagnostics);
@@ -889,7 +985,7 @@ fn write_cooperative_skynet_preview_snapshot() {
         snapshot.pid = pid;
         snapshot.captured_unix_secs = time;
         let r = reader(Regions(regions));
-        let mut heaps = capture::discover(&r, pid, None, &[], Some(state)).unwrap();
+        let mut heaps = capture::discover(&r, pid, None, &[], Some(state), &mut snapshot).unwrap();
         assert_eq!(heaps.len(), 1);
         let discovered = heaps.values_mut().next().unwrap();
         discovered.services = vec![format!("trace_{name} ({handle:08x})")];

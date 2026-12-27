@@ -44,9 +44,64 @@ impl Target {
 enum Mode {
     /// Single VM (plain Lua). The lua_State address is discovered lazily (0 = not yet
     /// found) so spawn mode can start before the Lua VM is initialized.
-    Single { addr: Cell<usize> },
+    Single(SingleVm),
     /// Skynet multi-VM; re-enumerated each tick from the `H` global.
     Skynet { h_addr: usize },
+}
+
+#[derive(Default)]
+struct SingleVm {
+    addr: Cell<usize>,
+    failures: Cell<u8>,
+    retry_after: Cell<Option<Instant>>,
+}
+
+impl SingleVm {
+    fn walk(
+        &self,
+        now: Instant,
+        discover: impl FnOnce() -> Result<Option<(usize, Vec<StackFrame>)>>,
+        walk_cached: impl FnOnce(usize) -> Result<Vec<StackFrame>>,
+    ) -> Result<Option<Vec<StackFrame>>> {
+        let addr = self.addr.get();
+        if addr == 0 {
+            if self.retry_after.get().is_some_and(|t| now < t) {
+                return Ok(None);
+            }
+            // Keep startup eager. After losing a known VM, limit repeated
+            // full scans while an embedding application has no interpreter.
+            if self.retry_after.get().is_some() {
+                self.retry_after.set(Some(now + Duration::from_millis(500)));
+            }
+            let Some((addr, frames)) = discover()? else {
+                return Ok(None);
+            };
+            info!("single-VM mode: lua_State at 0x{addr:x}");
+            self.addr.set(addr);
+            self.retry_after.set(None);
+            return Ok(Some(frames));
+        }
+
+        let result = walk_cached(addr);
+        // An empty stack can be an idle VM. A single torn read is normal.
+        if matches!(
+            result,
+            Err(TracemoonError::InvalidLuaState { .. }
+                | TracemoonError::MemoryRead { .. }
+                | TracemoonError::CallInfoLoop { .. })
+        ) {
+            self.failures.set(self.failures.get() + 1);
+            if self.failures.get() >= 3 {
+                warn!("Lost lua_State at 0x{addr:x}, restarting discovery");
+                self.addr.set(0);
+                self.failures.set(0);
+                self.retry_after.set(Some(now));
+            }
+        } else {
+            self.failures.set(0);
+        }
+        result.map(Some)
+    }
 }
 
 /// Main sampler coordinator
@@ -109,12 +164,12 @@ impl Sampler {
             Mode::Skynet { h_addr }
         } else {
             info!("single-VM mode: lua_State will be discovered on first sample");
-            Mode::Single { addr: Cell::new(0) }
+            Mode::Single(SingleVm::default())
         };
         if matches!(mode, Mode::Skynet { .. }) {
             layout = LuaLayout::for_skynet(layout.version);
         }
-        if !config.services.is_empty() && matches!(mode, Mode::Single { .. }) {
+        if !config.services.is_empty() && matches!(mode, Mode::Single(_)) {
             return Err(TracemoonError::Config(
                 "--service requires a skynet target (H symbol must be resolvable)".into(),
             ));
@@ -123,7 +178,7 @@ impl Sampler {
         // Native C-stack unwinder is meaningful only for a single VM: a ptrace register
         // snapshot maps to one worker thread, not to a specific skynet service.
         let native_unwinder = match &mode {
-            Mode::Single { .. } => NativeUnwinder::new(pid),
+            Mode::Single(_) => NativeUnwinder::new(pid),
             Mode::Skynet { .. } => None,
         };
 
@@ -307,26 +362,31 @@ impl Sampler {
     /// yet, in spawn mode); a non-empty vector may still hold empty stacks when the walk
     /// itself produced no frames.
     fn sample(&self) -> Result<Vec<Vec<StackFrame>>> {
+        self.refresh_layout();
+        let layout = self.layout.get();
         match &self.mode {
-            Mode::Single { addr } => {
-                // Lazily discover the lua_State (spawn mode: it may not exist yet).
-                let mut lua_state_addr = addr.get();
-                if lua_state_addr == 0 {
-                    self.refresh_layout();
-                    match self.discover_single_vm(&self.layout.get()) {
-                        Some(found) => {
-                            info!("single-VM mode: lua_State at 0x{:x}", found);
-                            addr.set(found);
-                            // A successful walk confirms the layout: stop re-detecting.
-                            self.layout_fixed.set(true);
-                            lua_state_addr = found;
-                        }
-                        None => return Ok(Vec::new()), // retry next tick
-                    }
-                }
-                Ok(vec![self.sample_single(lua_state_addr)?])
+            Mode::Single(vm) => {
+                let frames = vm.walk(
+                    Instant::now(),
+                    || {
+                        LuaStateDiscovery::new(self.reader.as_ref(), &layout, self.pid())
+                            .find_first()
+                    },
+                    |addr| StackWalker::new(self.reader.as_ref(), &layout).walk(addr),
+                )?;
+                let Some(frames) = frames else {
+                    return Ok(Vec::new());
+                };
+                self.layout_fixed.set(true);
+                Ok(vec![self.merge_native(frames)])
             }
-            Mode::Skynet { h_addr } => self.sample_skynet(*h_addr),
+            Mode::Skynet { h_addr } => {
+                let stacks = self.sample_skynet(*h_addr)?;
+                if !stacks.is_empty() {
+                    self.layout_fixed.set(true);
+                }
+                Ok(stacks)
+            }
         }
     }
 
@@ -366,24 +426,8 @@ impl Sampler {
         }
     }
 
-    /// Discover the single plain-Lua VM. Among all scan candidates, pick the first whose
-    /// stack actually walks to a non-empty result — the loose `tt==thread` scan alone
-    /// yields many false positives, especially early in a spawned process's life.
-    fn discover_single_vm(&self, layout: &LuaLayout) -> Option<usize> {
-        let discovery = LuaStateDiscovery::new(self.reader.as_ref(), layout, self.pid());
-        let candidates = discovery.find_all().unwrap_or_default();
-        let walker = StackWalker::new(self.reader.as_ref(), layout);
-        candidates
-            .into_iter()
-            .find(|&addr| matches!(walker.walk(addr), Ok(frames) if !frames.is_empty()))
-    }
-
-    /// Sample a single VM, merging native (C) context with the Lua stack.
-    fn sample_single(&self, lua_state_addr: usize) -> Result<Vec<StackFrame>> {
-        let layout = self.layout.get();
-        let walker = StackWalker::new(self.reader.as_ref(), &layout);
-        let mut lua_frames = walker.walk(lua_state_addr)?;
-
+    /// Merge native context into the already sampled single-VM Lua stack.
+    fn merge_native(&self, mut lua_frames: Vec<StackFrame>) -> Vec<StackFrame> {
         // Resolve C function symbols for Lua frames
         for frame in &mut lua_frames {
             if frame.is_c && frame.name.is_empty() && frame.func_addr != 0 {
@@ -430,7 +474,7 @@ impl Sampler {
             merged.push(frame);
         }
 
-        Ok(merged)
+        merged
     }
 
     /// Sample all skynet VMs. Each service becomes its own stack with a
@@ -439,7 +483,10 @@ impl Sampler {
     fn sample_skynet(&self, h_addr: usize) -> Result<Vec<Vec<StackFrame>>> {
         let layout = self.layout.get();
         let disc = SkynetDiscovery::new(self.reader.as_ref(), &layout, h_addr);
-        let vms = disc.enumerate()?;
+        let vms = disc.enumerate(|message| {
+            debug!("{message}");
+            Ok(())
+        })?;
 
         let walker = StackWalker::new(self.reader.as_ref(), &layout);
         let mut stacks = Vec::new();
@@ -680,6 +727,35 @@ fn ctrlc_setup(running: Arc<AtomicBool>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_vm_retries_with_backoff_and_recovers() {
+        let vm = SingleVm::default();
+        let now = Instant::now();
+        let found = |addr| Ok(Some((addr, vec![StackFrame::root("sample".into())])));
+        let fail = |addr| Err(TracemoonError::InvalidLuaState { addr });
+        vm.walk(now, || found(0x1000), |_| unreachable!()).unwrap();
+        assert!(vm.walk(now, || unreachable!(), fail).is_err());
+        vm.walk(now, || unreachable!(), |_| Ok(vec![])).unwrap();
+        for _ in 0..3 {
+            assert!(vm.walk(now, || unreachable!(), fail).is_err());
+        }
+        assert!(vm
+            .walk(now, || Ok(None), |_| unreachable!())
+            .unwrap()
+            .is_none());
+        assert!(vm
+            .walk(now, || unreachable!(), |_| unreachable!())
+            .unwrap()
+            .is_none());
+        vm.walk(
+            now + Duration::from_secs(1),
+            || found(0x2000),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(vm.addr.get(), 0x2000);
+    }
 
     #[test]
     fn service_selection_is_exact_and_accepts_named_service_handles() {

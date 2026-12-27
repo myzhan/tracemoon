@@ -178,6 +178,11 @@ target's lua_State address is already known. Resource exhaustion or inconsistent
 an explicitly incomplete snapshot and return a nonzero exit code. Failures before successful
 freeze may return without a snapshot. Target code is never injected and GC is never forced.
 
+Skynet enumeration records missing slots and failed service reads as incomplete coverage.
+Readable heaps remain available for inspection. Report files can contain application
+strings, so `mem report -o` writes a private temporary file and atomically replaces
+the destination. It rejects paths that alias the input or the supplied executable.
+
 The default text report is printed to stdout; `heap.tmoon` stores a versioned JSON object
 graph for later reporting and object inspection. The report shows a service allocation
 ranking, type totals, large-object candidates, shallow/reachable sizes, bounded entry
@@ -274,8 +279,10 @@ process means occasionally reading a half-written structure.
    `-- <cmd>`) and hold it at the exec boundary so no startup samples are missed
 2. **Detect** the Lua version (5.4/5.5) from the target binary's rodata and select the matching memory layout
 3. **Discover** the Lua VM(s):
-   - Plain Lua: scan process memory for a valid `lua_State`
-   - skynet: walk the `H` (`handle_storage`) global → service slots → `snlua.activeL`, one VM per service
+   - Plain Lua scans writable regions in 64 KiB chunks and caches the first walkable
+     `lua_State`. Repeated structural failures trigger rediscovery.
+   - Skynet reads the service slots and name table in batches each tick, then walks
+     `snlua.activeL` for each selected Lua service.
 4. **Sample** at configurable frequency (default 100 Hz):
    - Walk each VM's Lua `CallInfo` chain for Lua-level stacks
    - Single-VM mode also unwinds the native C stack (libunwind-ptrace on Linux x86_64, frame
@@ -290,6 +297,9 @@ process means occasionally reading a half-written structure.
    - C: parse Mach-O/ELF symbol tables from mapped binaries (undefined imports excluded,
      load base taken from the lowest mapping / `__TEXT`)
 6. **Output** aggregated stacks as flamegraph SVG or collapsed text
+
+Frame labels escape control characters and backslashes. Collapsed text and SVG encode a
+semicolon within a frame as `\x3b` so dynamically loaded chunks keep their frame boundaries.
 
 Deeper design notes are in [docs/lua-profiler-ptrace.md](docs/lua-profiler-ptrace.md); what we
 plan to build next (temporal views, speedscope, per-service views, heap analysis,

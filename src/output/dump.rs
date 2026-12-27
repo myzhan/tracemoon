@@ -20,9 +20,7 @@ pub fn format(stacks: &[Vec<StackFrame>], label: &str, pid: i32) -> String {
 
         // A synthetic service-root frame (raw_label) is the shallowest (last) frame.
         let (header, frames): (String, &[StackFrame]) = match stack.last() {
-            Some(f) if f.raw_label.is_some() => {
-                (f.raw_label.clone().unwrap(), &stack[..stack.len() - 1])
-            }
+            Some(f) if f.raw_label.is_some() => (f.format(), &stack[..stack.len() - 1]),
             _ => (format!("Stack #{}", i), stack.as_slice()),
         };
 

@@ -12,6 +12,12 @@ length/data fields, and removing `global_State.seed` moves `gcstate`. We check b
 sets independently and run the heap decoder against allocator dumps built with both Lua
 libraries. Do not replace the embedded Lua with stock Lua to make these checks pass.
 
+The CPU layout probe also uses stock Lua 5.5.0 headers at
+`a5522f06d2679b8f18534fd6a9968f7eb539dc31`. The build script extracts that revision
+from the Lua submodule's object database without changing its checkout. CI fetches the
+revision explicitly. In a shallow local clone, run `git -C tests/vendor/lua fetch origin v5.5.0`
+if the script warns about missing headers.
+
 ## Setup and build
 
 ```bash

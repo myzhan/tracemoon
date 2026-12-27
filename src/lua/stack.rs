@@ -85,8 +85,25 @@ impl StackFrame {
         }
     }
 
-    /// Format the frame for collapsed stack output.
+    /// Chunk names can contain the entire body of load(), including newlines.
+    /// Keep labels on one line and escape the escape character to avoid collisions.
     pub fn format(&self) -> String {
+        let label = self.label();
+        if !label.contains(|c: char| c == '\\' || c.is_control()) {
+            return label;
+        }
+        let mut out = String::with_capacity(label.len());
+        for c in label.chars() {
+            if c == '\\' || c.is_control() {
+                out.extend(c.escape_default());
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    fn label(&self) -> String {
         if let Some(label) = &self.raw_label {
             return label.clone();
         }

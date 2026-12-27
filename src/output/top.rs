@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::output::Aggregator;
 
-/// Per-function sample counts derived from collapsed stacks.
+/// Per-function sample counts derived from base-to-leaf stacks.
 #[derive(Debug, Clone)]
 pub struct FnStat {
     pub function: String,
@@ -14,31 +14,26 @@ pub struct FnStat {
     pub total: u64,
 }
 
-/// Compute per-function `own`/`total` counts from aggregated collapsed stacks.
+/// Compute per-function counts from aggregated stacks.
 ///
-/// Keys are `base;mid;…;leaf` (base-to-current order, as produced by the aggregator). A
+/// Keys are in base-to-current order, as produced by the aggregator. A
 /// function's `total` counts every stack it appears in; `own` counts only stacks where it is
 /// the leaf. A function appearing multiple times in one stack is counted once toward `total`.
-pub fn function_stats(stacks: &HashMap<String, u64>) -> Vec<FnStat> {
+pub fn function_stats(stacks: &HashMap<Vec<String>, u64>) -> Vec<FnStat> {
     let mut own: HashMap<&str, u64> = HashMap::new();
     let mut total: HashMap<&str, u64> = HashMap::new();
 
-    for (key, &count) in stacks {
-        let frames: Vec<&str> = key.split(';').collect();
-        if frames.is_empty() {
-            continue;
-        }
-
+    for (frames, &count) in stacks {
         // total: each distinct frame in this stack gets `count` once.
         let mut seen = std::collections::HashSet::new();
-        for &frame in &frames {
+        for frame in frames {
             if seen.insert(frame) {
                 *total.entry(frame).or_insert(0) += count;
             }
         }
 
         // own: the leaf frame (last, current function).
-        if let Some(&leaf) = frames.last() {
+        if let Some(leaf) = frames.last() {
             *own.entry(leaf).or_insert(0) += count;
         }
     }
@@ -105,9 +100,9 @@ mod tests {
     fn test_function_stats_own_and_total() {
         let mut stacks = HashMap::new();
         // main -> a -> b   (b is leaf)   x10
-        stacks.insert("main;a;b".to_string(), 10u64);
+        stacks.insert(vec!["main".into(), "a".into(), "b".into()], 10u64);
         // main -> a        (a is leaf)   x5
-        stacks.insert("main;a".to_string(), 5u64);
+        stacks.insert(vec!["main".into(), "a".into()], 5u64);
 
         let stats = function_stats(&stacks);
         let get = |name: &str| stats.iter().find(|s| s.function == name).unwrap();
@@ -132,7 +127,7 @@ mod tests {
     fn test_function_counted_once_per_stack_for_total() {
         let mut stacks = HashMap::new();
         // recursive-ish: f appears twice in one stack
-        stacks.insert("main;f;f".to_string(), 3u64);
+        stacks.insert(vec!["main".into(), "f".into(), "f".into()], 3u64);
         let stats = function_stats(&stacks);
         let f = stats.iter().find(|s| s.function == "f").unwrap();
         // total counted once per stack, not twice

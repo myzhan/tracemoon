@@ -37,6 +37,9 @@ impl BudgetReader {
         if !self.running.load(Ordering::Relaxed) || Instant::now() >= self.deadline {
             return Err(bad("Capture cancelled or read time budget exhausted"));
         }
+        if self.bytes.load(Ordering::Relaxed) > self.max_bytes {
+            return Err(bad("Capture read-byte budget exhausted"));
+        }
         Ok(())
     }
 }
@@ -79,6 +82,7 @@ pub fn discover(
     h: Option<usize>,
     services: &[String],
     state: Option<usize>,
+    snapshot: &mut Snapshot,
 ) -> Result<BTreeMap<usize, DiscoveredHeap>> {
     let ranges = if h.is_none() && state.is_none() && services.is_empty() {
         proc_maps::get_process_maps(pid as proc_maps::Pid)
@@ -90,7 +94,7 @@ pub fn discover(
     } else {
         Vec::new()
     };
-    discover_ranges(r, &ranges, h, services, state)
+    discover_ranges(r, &ranges, h, services, state, snapshot)
 }
 
 /// Both live mappings and core PT_LOAD ranges use the same validated VM discovery.
@@ -100,6 +104,7 @@ pub fn discover_ranges(
     h: Option<usize>,
     services: &[String],
     state: Option<usize>,
+    snapshot: &mut Snapshot,
 ) -> Result<BTreeMap<usize, DiscoveredHeap>> {
     let mut heaps = BTreeMap::<usize, DiscoveredHeap>::new();
     let layout = if h.is_some() {
@@ -108,7 +113,11 @@ pub fn discover_ranges(
         LuaLayout::for_version(LuaVersion::Lua54)
     };
     if let Some(h) = h {
-        let vms = SkynetDiscovery::new(r, &layout, h).enumerate()?;
+        let vms = SkynetDiscovery::new(r, &layout, h).enumerate(|message| {
+            r.check()?;
+            diagnostic(snapshot, message);
+            Ok(())
+        })?;
         for vm in vms {
             r.check()?;
             if !services.is_empty()
@@ -118,7 +127,14 @@ pub fn discover_ranges(
             {
                 continue;
             }
-            let g = valid_global(r, vm.lua_state_addr)?;
+            let g = match valid_global(r, vm.lua_state_addr) {
+                Ok(g) => g,
+                Err(e) => {
+                    r.check()?;
+                    diagnostic(snapshot, format!("skynet {} global state: {e}", vm.label));
+                    continue;
+                }
+            };
             let heap = heaps.entry(g).or_default();
             heap.services
                 .push(format!("{} ({:08x})", vm.label, vm.handle));
@@ -136,35 +152,29 @@ pub fn discover_ranges(
         );
     } else {
         for &(base, size) in ranges {
-            let end = at(base, size);
-            let mut start = base;
-            while start < end {
-                r.check()?;
-                let len = (end - start).min(64 * 1024);
-                // Include the next aligned word's tag/status when a state straddles
-                // chunks; advance by len so candidates are not counted twice.
-                match r.read_memory(start, (end - start).min(len + 16)) {
-                    Ok(bytes) => {
-                        for offset in (0..len.min(bytes.len().saturating_sub(10))).step_by(8) {
-                            if bytes[offset + 8] == 8 && bytes[offset + 10] <= 6 {
-                                if let Ok(g) = valid_global(r, at(start, offset)) {
-                                    heaps.entry(g).or_insert_with(|| DiscoveredHeap {
-                                        services: vec!["single VM".into()],
-                                        active_threads: Vec::new(),
-                                    });
-                                }
-                            }
-                        }
+            r.check()?;
+            crate::process::discovery::scan_range::<()>(
+                r,
+                &layout,
+                base,
+                size,
+                |state| {
+                    // A tag match alone is common in arbitrary process data.
+                    if let Ok(g) = valid_global(r, state) {
+                        heaps.entry(g).or_insert_with(|| DiscoveredHeap {
+                            services: vec!["single VM".into()],
+                            active_threads: Vec::new(),
+                        });
                     }
-                    Err(e) => {
-                        r.check()?;
-                        if r.bytes.load(Ordering::Relaxed) > r.max_bytes {
-                            return Err(e);
-                        }
-                    }
-                }
-                start = at(start, len);
-            }
+                    r.check()?;
+                    Ok(None)
+                },
+                |addr, e| {
+                    r.check()?;
+                    diagnostic(snapshot, format!("VM scan at 0x{addr:x}: {e}"));
+                    Ok(())
+                },
+            )?;
         }
     }
     if heaps.is_empty() {

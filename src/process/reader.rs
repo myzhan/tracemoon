@@ -127,13 +127,17 @@ pub fn read_string(
 ) -> Result<String> {
     let max_len = max_len.min(MAX_CSTRING_LEN);
     validate_addr(addr, max_len)?;
-    let bytes = reader.read_memory(addr, max_len)?;
-
-    // Find null terminator
-    let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-
-    String::from_utf8(bytes[..len].to_vec())
-        .map_err(|e| TracemoonError::Other(format!("Invalid UTF-8: {}", e)))
+    // A valid NUL can precede an unmapped page. Only cross a 4 KiB
+    // boundary if the string actually continues onto the next page.
+    let first = max_len.min(4096 - addr % 4096);
+    let mut bytes = reader.read_memory(addr, first)?;
+    if first < max_len && !bytes.contains(&0) {
+        bytes.extend(reader.read_memory(addr.saturating_add(first), max_len - first)?);
+    }
+    if let Some(end) = bytes.iter().position(|&b| b == 0) {
+        bytes.truncate(end);
+    }
+    String::from_utf8(bytes).map_err(|e| TracemoonError::Other(format!("Invalid UTF-8: {}", e)))
 }
 
 #[cfg(test)]
@@ -241,6 +245,18 @@ mod tests {
         // zero-extended into a plausible-looking value.
         let err = read_struct::<u64>(&ShortReader(4), BASE).unwrap_err();
         assert!(matches!(err, TracemoonError::MemoryRead { .. }));
+    }
+
+    #[test]
+    fn cstring_at_page_boundary_only_reads_needed_pages() {
+        let mut r = WindowReader::new(0x1ffc, 4);
+        r.write(0x1ffc, b"lua\0");
+        assert_eq!(read_string(&r, 0x1ffc, 128).unwrap(), "lua");
+        r.write_u8(0x1fff, b'5');
+        assert!(read_string(&r, 0x1ffc, 128).is_err());
+        let mut r = WindowReader::new(0x1ffc, 128);
+        r.write(0x1ffc, b"lua55\0");
+        assert_eq!(read_string(&r, 0x1ffc, 128).unwrap(), "lua55");
     }
 
     #[test]

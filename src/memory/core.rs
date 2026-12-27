@@ -485,7 +485,6 @@ pub fn read(path: &Path, options: &Options) -> Result<snapshot::Snapshot> {
         bytes: AtomicU64::new(0),
         running: Arc::new(AtomicBool::new(true)),
     };
-    let heaps = capture::discover_ranges(&r, &ranges, h, &options.services, options.state)?;
     let mut s = snapshot::Snapshot {
         schema_version: 1,
         tool_version: env!("CARGO_PKG_VERSION").into(),
@@ -510,6 +509,7 @@ pub fn read(path: &Path, options: &Options) -> Result<snapshot::Snapshot> {
         diagnostics,
         heaps: Vec::new(),
     };
+    let heaps = capture::discover_ranges(&r, &ranges, h, &options.services, options.state, &mut s)?;
     capture::collect(
         &r,
         heaps,

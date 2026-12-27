@@ -10,8 +10,8 @@ use std::collections::HashMap;
 /// success rate computed over stacks and a failure count computed over ticks would not be
 /// comparable (10 good services followed by one dead tick would read as "90.9% ok").
 pub struct Aggregator {
-    /// Map from stack trace (as string key) to count
-    stacks: HashMap<String, u64>,
+    /// Keep frame boundaries even when a chunk name contains a semicolon.
+    stacks: HashMap<Vec<String>, u64>,
     /// Sampling ticks attempted — the success-rate denominator.
     total_ticks: u64,
     /// Ticks that produced no usable (non-empty) stack.
@@ -68,21 +68,13 @@ impl Aggregator {
         self.failed_ticks += 1;
     }
 
-    /// Convert frames to a semicolon-separated key
-    /// Frames should be deepest-first (current function first)
-    /// Output is reversed so base is first (standard flamegraph format)
-    fn frames_to_key(frames: &[StackFrame]) -> String {
-        // Reverse to get base-to-current order for flamegraph
-        frames
-            .iter()
-            .rev()
-            .map(|f| f.format())
-            .collect::<Vec<_>>()
-            .join(";")
+    /// Reverse deepest-first samples once for all base-to-leaf consumers.
+    fn frames_to_key(frames: &[StackFrame]) -> Vec<String> {
+        frames.iter().rev().map(StackFrame::format).collect()
     }
 
     /// Get all aggregated stacks with counts
-    pub fn get_stacks(&self) -> &HashMap<String, u64> {
+    pub fn get_stacks(&self) -> &HashMap<Vec<String>, u64> {
         &self.stacks
     }
 
@@ -121,7 +113,7 @@ impl Aggregator {
     }
 
     /// Get the top N most frequent stacks
-    pub fn top_stacks(&self, n: usize) -> Vec<(&String, &u64)> {
+    pub fn top_stacks(&self, n: usize) -> Vec<(&Vec<String>, &u64)> {
         let mut sorted: Vec<_> = self.stacks.iter().collect();
         sorted.sort_by(|a, b| b.1.cmp(a.1));
         sorted.truncate(n);
@@ -224,6 +216,6 @@ mod tests {
 
         let key = Aggregator::frames_to_key(&frames);
         // Should be reversed: base to current
-        assert_eq!(key, "[C]:main;b.lua:5:outer;a.lua:10:inner");
+        assert_eq!(key, ["[C]:main", "b.lua:5:outer", "a.lua:10:inner"]);
     }
 }

@@ -9,7 +9,7 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
@@ -387,13 +387,52 @@ pub fn run(command: MemoryCommand) -> Result<()> {
                 ReportFormat::Html => html::report(&snapshot, top, show_addresses),
             };
             if let Some(output) = output {
-                std::fs::write(output, report)?;
+                write_report(&output, &input, core.exe.as_deref(), &report)?;
             } else {
                 print!("{report}");
             }
             Ok(())
         }
     }
+}
+
+fn write_report(output: &Path, input: &Path, exe: Option<&Path>, report: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+
+    // Follow links for the identity check. Distinct path strings can name
+    // the same snapshot, core, or executable even after canonicalization.
+    match output.metadata() {
+        Ok(dest) => {
+            for source in std::iter::once(input).chain(exe) {
+                let src = source.metadata()?;
+                if (dest.dev(), dest.ino()) == (src.dev(), src.ino()) {
+                    return Err(TracemoonError::Config(format!(
+                        "Report output would overwrite input {}",
+                        source.display()
+                    )));
+                }
+            }
+            if !dest.is_file() {
+                return Err(TracemoonError::Config(
+                    "Report output must be a file".into(),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    // A report can contain the same sensitive strings as its snapshot.
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(report.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(output).map_err(|err| err.error)?;
+    Ok(())
 }
 
 fn capture_process(options: CaptureOptions) -> Result<()> {
@@ -456,7 +495,6 @@ fn capture_process(options: CaptureOptions) -> Result<()> {
         bytes: AtomicU64::new(0),
         running,
     };
-    let heaps = capture::discover(&reader, pid, h, &options.services, options.state);
     let mut snapshot = snapshot::Snapshot {
         schema_version: 1,
         tool_version: env!("CARGO_PKG_VERSION").into(),
@@ -487,7 +525,14 @@ fn capture_process(options: CaptureOptions) -> Result<()> {
         diagnostics: Vec::new(),
         heaps: Vec::new(),
     };
-    match heaps {
+    match capture::discover(
+        &reader,
+        pid,
+        h,
+        &options.services,
+        options.state,
+        &mut snapshot,
+    ) {
         Ok(heaps) => capture::collect(
             &reader,
             heaps,
