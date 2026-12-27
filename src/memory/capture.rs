@@ -42,10 +42,8 @@ impl BudgetReader {
         }
         Ok(())
     }
-}
 
-impl ProcessMemoryReader for BudgetReader {
-    fn read_memory(&self, addr: usize, len: usize) -> Result<Vec<u8>> {
+    fn read_bounded(&self, addr: usize, len: usize, immutable: bool) -> Result<Vec<u8>> {
         self.check()?;
         crate::process::reader::validate_addr(addr, len)?;
         if len > 1024 * 1024
@@ -57,11 +55,24 @@ impl ProcessMemoryReader for BudgetReader {
         {
             return Err(bad("Capture read-byte budget exhausted"));
         }
-        let bytes = self.inner.read_memory(addr, len)?;
+        let bytes = if immutable {
+            self.inner.read_immutable(addr, len)?
+        } else {
+            self.inner.read_memory(addr, len)?
+        };
         if bytes.len() != len {
             return Err(bad("Short remote read during heap capture"));
         }
         Ok(bytes)
+    }
+}
+
+impl ProcessMemoryReader for BudgetReader {
+    fn read_memory(&self, addr: usize, len: usize) -> Result<Vec<u8>> {
+        self.read_bounded(addr, len, false)
+    }
+    fn read_immutable(&self, addr: usize, len: usize) -> Result<Vec<u8>> {
+        self.read_bounded(addr, len, true)
     }
 }
 
@@ -417,7 +428,9 @@ impl Decoder<'_> {
 
     fn cache_string(&mut self, addr: usize, info: &l::StringInfo) -> Result<String> {
         let len = info.length;
-        let bytes = self.r.read_memory(info.data, len.min(STRING_PREVIEW))?;
+        let bytes = self
+            .r
+            .read_bounded(info.data, len.min(STRING_PREVIEW), info.external)?;
         let mut text = String::from_utf8_lossy(&bytes).into_owned();
         if len > STRING_PREVIEW {
             text.push('…');

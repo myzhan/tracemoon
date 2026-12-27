@@ -23,6 +23,12 @@ const MAX_REMOTE_ADDR: usize = 0x00ff_ffff_ffff_ffff;
 pub trait ProcessMemoryReader: Send + Sync {
     /// Read raw bytes from the target process
     fn read_memory(&self, addr: usize, len: usize) -> Result<Vec<u8>>;
+
+    /// The caller knows these bytes are immutable for the referenced object's lifetime.
+    /// Core readers may recover a missing literal from the matching executable.
+    fn read_immutable(&self, addr: usize, len: usize) -> Result<Vec<u8>> {
+        self.read_memory(addr, len)
+    }
 }
 
 /// Reject addresses that cannot be a real user-space mapping of `len` bytes.

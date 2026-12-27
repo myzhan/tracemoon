@@ -132,6 +132,7 @@ pub struct HeapLayout {
 }
 
 pub struct StringInfo {
+    pub external: bool,
     pub data: usize,
     pub length: usize,
     pub allocated: u64,
@@ -278,6 +279,7 @@ impl HeapLayout {
         };
         if tag == 4 || self.version == LuaVersion::Lua54 {
             return Ok(StringInfo {
+                external: false,
                 data: slot,
                 length,
                 allocated: size(self.string_data)?,
@@ -287,13 +289,17 @@ impl HeapLayout {
         // storage belongs to the caller even when it provides a deallocator.
         let header = self.string_data + 8;
         let data = read_struct::<u64>(r, slot)? as usize;
-        let allocated = match read_struct::<i8>(r, at(addr, STRING_SHORT_LENGTH))? {
+        let kind = read_struct::<i8>(r, at(addr, STRING_SHORT_LENGTH))?;
+        let allocated = match kind {
             -1 => size(header)?,
             -2 => header as u64,
             -3 => (header + 16) as u64,
             _ => return Err(invalid("Invalid Lua 5.5 long-string kind")),
         };
         Ok(StringInfo {
+            // Lua's loadlib also uses a const literal with a cleanup
+            // callback. LSTRMEM describes ownership, not mutability.
+            external: matches!(kind, -2 | -3),
             data,
             length,
             allocated,

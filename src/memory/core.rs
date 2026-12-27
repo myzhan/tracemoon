@@ -36,6 +36,7 @@ struct Segment {
 
 struct Mapping {
     start: u64,
+    end: u64,
     offset: u64,
     path: String,
 }
@@ -248,6 +249,7 @@ impl Image {
             }
             self.mappings.push(Mapping {
                 start,
+                end,
                 offset: file_offset,
                 path: String::from_utf8_lossy(name).into_owned(),
             });
@@ -326,6 +328,46 @@ impl Image {
         Ok(h.map(|a| a as usize))
     }
 
+    // GDB can leave an entire file-backed mapping out of PT_LOAD. NT_FILE has
+    // no permissions, so use it only for known immutable Lua literals, never
+    // for ordinary reads. Require the same mapped file as AT_PHDR and an exact
+    // file offset in the explicit executable's read-only data segment.
+    fn omitted_literal(&self, address: u64, len: usize) -> Option<&[u8]> {
+        if len > 1024 * 1024 {
+            return None;
+        }
+        let end = address.checked_add(len as u64)?;
+        let index = self
+            .loads
+            .partition_point(|s| s.address + s.memory <= address);
+        if self.loads.get(index).is_some_and(|s| s.address < end) {
+            return None;
+        }
+        let (bytes, segments, bias) = self.executable.as_ref()?;
+        let original = address.checked_sub(*bias)?;
+        let segment = segments.iter().find(|s| {
+            s.kind == 1
+                && s.flags & 7 == 4
+                && original >= s.address
+                && original
+                    .checked_add(len as u64)
+                    .is_some_and(|e| e <= s.address + s.size)
+        })?;
+        let offset = segment.offset + (original - segment.address);
+        let phdr = self.phdr?;
+        let main = self
+            .mappings
+            .iter()
+            .find(|m| m.start <= phdr && phdr < m.end)?;
+        self.mappings.iter().find(|m| {
+            m.start <= address
+                && end <= m.end
+                && m.path == main.path
+                && m.offset.checked_add(address - m.start) == Some(offset)
+        })?;
+        bytes.get(offset as usize..(offset as usize).checked_add(len)?)
+    }
+
     fn detect_version(&self) -> Result<Option<HeapVersion>> {
         let mut found = None;
         if let Some((bytes, _, _)) = &self.executable {
@@ -348,6 +390,15 @@ impl Image {
 }
 
 impl ProcessMemoryReader for Image {
+    fn read_immutable(&self, addr: usize, len: usize) -> Result<Vec<u8>> {
+        crate::process::reader::validate_addr(addr, len)?;
+        self.read_memory(addr, len).or_else(|error| {
+            self.omitted_literal(addr as u64, len)
+                .map(<[u8]>::to_vec)
+                .ok_or(error)
+        })
+    }
+
     fn read_memory(&self, addr: usize, len: usize) -> Result<Vec<u8>> {
         crate::process::reader::validate_addr(addr, len)?;
         if len > 1024 * 1024 {
@@ -643,6 +694,7 @@ mod tests {
             without_auxv.phdr = None;
             without_auxv.mappings.push(Mapping {
                 start: runtime,
+                end: runtime + 0x200,
                 offset: 0,
                 path: exe.to_string_lossy().into_owned(),
             });
@@ -687,6 +739,43 @@ mod tests {
                 .to_string()
                 .contains("matching build"));
         }
+    }
+
+    #[test]
+    fn gdb_omitted_mapping_only_recovers_verified_executable_literals() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("lua");
+        let core = dir.path().join("core");
+        executable(&exe, 0);
+        let mut notes = note(
+            6,
+            &[3u64, 0x7040, 0, 0]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        let mut files = [2u64, 1, 0x7000, 0x7100, 0, 0x7100, 0x7200, 0x100]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<_>>();
+        files.extend_from_slice(b"/other/host/lua\0/other/host/lua\0");
+        notes.extend(note(0x46494c45, &files));
+        fixture(&core, &[(0x8000, vec![0; 8], 16, 6)], &notes);
+        let mut image = Image::open(&core).unwrap();
+        image.attach_executable(&exe).unwrap();
+        assert!(image.read_memory(0x7190, 4).is_err());
+        assert_eq!(image.read_immutable(0x7190, 4).unwrap(), b"abcd");
+        assert!(image.read_immutable(0x71ff, 2).is_err());
+        assert!(image.read_immutable(0x8008, 1).is_err());
+        image.mappings[1].offset += 1;
+        assert!(image.read_immutable(0x7190, 4).is_err());
+        image.mappings[1].offset -= 1;
+        image.mappings[1].path.push('x');
+        assert!(image.read_immutable(0x7190, 4).is_err());
+        fixture(&core, &[(0x7190, vec![], 4, 6)], &notes);
+        let mut image = Image::open(&core).unwrap();
+        image.attach_executable(&exe).unwrap();
+        assert!(image.read_immutable(0x7190, 4).is_err());
     }
 
     #[test]
